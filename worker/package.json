@@ -1,0 +1,17 @@
+{
+  "name": "meeting-scheduler-worker",
+  "version": "1.0.0",
+  "description": "Meeting scheduler Cloudflare Worker (Hono + native fetch)",
+  "main": "src/index.js",
+  "type": "module",
+  "scripts": {
+    "dev":    "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "hono": "^4.12.2"
+  },
+  "devDependencies": {
+    "wrangler": "^4.68.1"
+  }
+}

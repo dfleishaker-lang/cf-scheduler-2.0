@@ -1,0 +1,33 @@
+name = "smart-meeting-scheduler"
+main = "src/index.js"
+compatibility_date = "2024-09-23"
+compatibility_flags = ["nodejs_compat"]
+account_id = "7d24e6884b8a5d15aaebe3d780fd768e"
+
+# KV namespace for booking tokens
+[[kv_namespaces]]
+binding = "BOOKINGS_KV"
+id = "a71eec7bd7684806a298c0079a7ead6c"
+preview_id = "a71eec7bd7684806a298c0079a7ead6c"
+
+# KV namespace for per-user Google OAuth refresh tokens
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "48141728a4e744b3af57f69363135967"
+preview_id = "48141728a4e744b3af57f69363135967"
+
+# Secrets (set via `wrangler secret put <NAME>`):
+#   GOOGLE_CLIENT_ID
+#   GOOGLE_CLIENT_SECRET
+#   GOOGLE_REDIRECT_URI
+#   CF_ACCESS_AUD      (from Cloudflare Access — Application Audience Tag)
+#   CF_TEAM_DOMAIN     (e.g. your-team.cloudflareaccess.com — for JWKS fetch)
+# Note: GOOGLE_REFRESH_TOKEN is no longer used (replaced by per-user OAUTH_KV)
+
+[vars]
+# Non-secret config — override per environment below if needed
+CLIENT_URL = "https://smart-meeting-scheduler.pages.dev"
+
+[env.preview]
+[env.preview.vars]
+CLIENT_URL = "http://localhost:5173"

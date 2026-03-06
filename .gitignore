@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Build output
+dist/
+build/
+
+# Environment files — NEVER commit secrets
+.env
+.env.*
+!.env.example
+
+# Local-only server (Express dev version — not for deployment)
+server/
+
+# Cloudflare / Wrangler
+.wrangler/
+.dev.vars
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs
+*.log
+npm-debug.log*

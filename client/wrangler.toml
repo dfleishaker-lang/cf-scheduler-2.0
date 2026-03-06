@@ -1,0 +1,16 @@
+name = "smart-meeting-scheduler"
+pages_build_output_dir = "dist"
+
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = "48141728a4e744b3af57f69363135967"
+
+[[services]]
+binding = "WORKER"
+service = "smart-meeting-scheduler"
+environment = "production"
+
+[vars]
+GOOGLE_CLIENT_ID = "1081685803434-sruh12ctf7tn6lgobf15eotugnlcbgdv.apps.googleusercontent.com"
+
+# GOOGLE_CLIENT_SECRET is set via: wrangler pages secret put GOOGLE_CLIENT_SECRET
