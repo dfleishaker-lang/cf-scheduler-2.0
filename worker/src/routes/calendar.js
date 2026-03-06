@@ -288,7 +288,8 @@ calendar.post('/available-slots', async (c) => {
     return c.json({ slots, durationMins: durMin, participants, timeZone });
   } catch (err) {
     console.error('[Slots] Error:', err.message);
-    return c.json({ error: err.message }, 500);
+    // SECURITY: never expose internal error details to clients
+    return c.json({ error: 'Failed to fetch available slots. Please try again.' }, 500);
   }
 });
 
@@ -363,7 +364,8 @@ calendar.post('/create-event', async (c) => {
     });
   } catch (err) {
     console.error('[CreateEvent] Error:', err.message);
-    return c.json({ error: err.message }, 500);
+    // SECURITY: never expose internal error details to clients
+    return c.json({ error: 'Failed to create calendar event. Please try again.' }, 500);
   }
 });
 

@@ -22,12 +22,12 @@ function randomToken() {
 }
 
 /**
- * Simple IP-keyed rate limiter backed by BOOKINGS_KV.
- * Returns true when the request is allowed, false when the limit is exceeded.
+ * IP-keyed rate limiter backed by BOOKINGS_KV with time-bucketed keys.
+ * KV does not support atomic increment — for strict enforcement use Durable Objects.
  */
 async function checkRateLimit(env, ip, action, maxPerMinute) {
-  const window = Math.floor(Date.now() / 60000);
-  const kvKey  = `rl:${action}:${ip}:${window}`;
+  const bucket = Math.floor(Date.now() / 60000);
+  const kvKey  = `rl:${action}:${ip}:${bucket}`;
   const count  = parseInt(await env.BOOKINGS_KV.get(kvKey) || '0', 10);
   if (count >= maxPerMinute) return false;
   await env.BOOKINGS_KV.put(kvKey, String(count + 1), { expirationTtl: RATE_LIMIT_TTL });

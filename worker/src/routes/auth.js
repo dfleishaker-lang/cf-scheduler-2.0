@@ -69,11 +69,13 @@ auth.get('/callback', async (c) => {
 
     // Return a small HTML page that sends postMessage to the opener (popup flow)
     // and closes itself. Falls back to redirect if not in a popup.
+    // SECURITY: restrict postMessage targetOrigin to configured CLIENT_URL
+    const clientOrigin = c.env.CLIENT_URL || '';
     return c.html(`<!DOCTYPE html>
 <html><body><script>
   try {
     if (window.opener) {
-      window.opener.postMessage('oauth_complete', '*');
+      window.opener.postMessage('oauth_complete', ${JSON.stringify(clientOrigin)} || window.location.origin);
       window.close();
     } else {
       window.location.href = ${JSON.stringify(c.env.CLIENT_URL || '/')};
@@ -84,19 +86,22 @@ auth.get('/callback', async (c) => {
 </script><p>Authenticated! You can close this window.</p></body></html>`);
   } catch (err) {
     console.error('[OAuth callback] Error:', err.message);
+    // SECURITY: do not leak internal error details to client-side HTML/postMessage
+    const safeError = 'Authentication failed. Please try again.';
+    const clientOrigin = c.env.CLIENT_URL || '';
     return c.html(`<!DOCTYPE html>
 <html><body><script>
   try {
     if (window.opener) {
-      window.opener.postMessage('oauth_error:${err.message.replace(/'/g, "\\'")}', '*');
+      window.opener.postMessage('oauth_error', ${JSON.stringify(clientOrigin)} || window.location.origin);
       window.close();
     } else {
-      window.location.href = ${JSON.stringify((c.env.CLIENT_URL || '/') + '?oauthError=' + encodeURIComponent(err.message))};
+      window.location.href = ${JSON.stringify(c.env.CLIENT_URL || '/')} + '?oauthError=' + encodeURIComponent('${safeError}');
     }
   } catch(e) {
-    window.location.href = ${JSON.stringify((c.env.CLIENT_URL || '/') + '?oauthError=' + encodeURIComponent(err.message))};
+    window.location.href = ${JSON.stringify(c.env.CLIENT_URL || '/')};
   }
-</script><p>Error: ${err.message}</p></body></html>`);
+</script><p>Authentication error. Please close this window and try again.</p></body></html>`);
   }
 });
 

@@ -66,8 +66,8 @@ app.use('*', async (c, next) => {
     }
   }
 
-  // 3. Dev mode fallback
-  if (!c.env.CF_ACCESS_AUD) {
+  // 3. Dev mode fallback — only allowed when ENVIRONMENT is explicitly "development"
+  if (!c.env.CF_ACCESS_AUD && c.env.ENVIRONMENT === 'development') {
     c.set('userEmail', c.env.DEV_EMAIL || 'dev@example.com');
     return next();
   }
@@ -111,7 +111,8 @@ app.get('/api/me', async (c) => {
     if (err instanceof OAuthRequiredError) {
       return c.json({ error: 'oauth_required', authUrl: '/api/oauth/google' }, 401);
     }
-    return c.json({ error: err.message }, 500);
+    // SECURITY: never expose internal error details to clients
+    return c.json({ error: 'Failed to fetch user info' }, 500);
   }
 });
 
@@ -119,7 +120,8 @@ app.get('/health', (c) => c.json({ status: 'ok' }));
 
 app.onError((err, c) => {
   console.error('Unhandled worker error:', err.message, err.stack);
-  return c.json({ error: 'Internal server error', detail: err.message }, 500);
+  // SECURITY: never expose internal error details to clients
+  return c.json({ error: 'Internal server error' }, 500);
 });
 
 export default app;
@@ -133,8 +135,9 @@ export default app;
  */
 async function verifyAccessJwt(token, env) {
   if (!env.CF_ACCESS_AUD) {
-    // No AUD configured — trust the JWT payload without signature check
-    // (useful for staging/preview; do NOT do this in production)
+    if (env.ENVIRONMENT !== 'development') {
+      throw new Error('CF_ACCESS_AUD must be configured in non-development environments');
+    }
     const payload = decodeJwtPayload(token);
     if (!payload?.email) throw new Error('No email in JWT payload');
     return payload.email;
