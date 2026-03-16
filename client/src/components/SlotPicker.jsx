@@ -1,6 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { getBooking, confirmBooking } from '../utils/api';
 
+// Note: only permit https:// URLs as hrefs — rejects javascript:, data:, etc.
+function safeHref(url) {
+  return typeof url === 'string' && /^https:\/\//.test(url) ? url : null;
+}
+
 export default function SlotPicker({ token }) {
   const [booking, setBooking] = useState(null);
   const [error, setError] = useState(null);
@@ -11,24 +16,48 @@ export default function SlotPicker({ token }) {
   const [confirmed, setConfirmed] = useState(null); // { slot, htmlLink, meetLink }
 
   useEffect(() => {
-    getBooking(token).then((data) => {
-      if (!data) setError('This booking link is invalid or has expired.');
-      else setBooking(data);
-      setLoading(false);
-    });
+    // (L7): add .catch() so a network failure doesn't leave the
+    // component permanently in the loading state with no user-visible feedback.
+    getBooking(token)
+      .then((data) => {
+        if (!data) setError('This booking link is invalid or has expired.');
+        else setBooking(data);
+      })
+      .catch(() => {
+        setError('Could not load booking details. Please check your connection and try again.');
+      })
+      .finally(() => setLoading(false));
   }, [token]);
+
+  const [inputError, setInputError] = useState('');
+
+  // FIX (M): validate email format client-side before submitting — the server
+  // validates it too, but surfacing a clear error in the UI avoids a round-trip
+  // and is better UX for the external (unauthenticated) recipient.
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
   const handleConfirm = async (slotIndex) => {
     if (!recipientName.trim() || !recipientEmail.trim()) {
-      alert('Please enter your name and email before selecting a time slot.');
+      // Note: replace alert() with inline error state — alert() leaks UI
+      // details outside the React rendering context and is harder to style/test.
+      setInputError('Please enter your name and email before selecting a time slot.');
       return;
     }
+    if (!EMAIL_RE.test(recipientEmail.trim())) {
+      setInputError('Please enter a valid email address.');
+      return;
+    }
+    setInputError('');
     setConfirming(true);
     try {
       const result = await confirmBooking(token, { slotIndex, recipientName, recipientEmail });
       setConfirmed(result);
     } catch (err) {
-      setError(err.message);
+      // (L6): never show raw err.message to unauthenticated users — it
+      // may contain internal API error details or server stack fragments.
+      // Log the real error for debugging; show a generic message in the UI.
+      console.error('[SlotPicker] confirmBooking error:', err.message);
+      setError('Something went wrong while confirming your slot. Please try again or contact the organizer.');
     }
     setConfirming(false);
   };
@@ -58,8 +87,8 @@ export default function SlotPicker({ token }) {
   // ── Already confirmed ────────────────────────────────────────────────────────
   if (booking.confirmed || confirmed) {
     const slot = confirmed?.slot || booking.confirmedSlot;
-    const htmlLink = confirmed?.htmlLink;
-    const meetLink = confirmed?.meetLink;
+    const htmlLink = safeHref(confirmed?.htmlLink);
+    const meetLink = safeHref(confirmed?.meetLink);
     return (
       <Page>
         <div style={{ textAlign: 'center' }}>
@@ -143,6 +172,7 @@ export default function SlotPicker({ token }) {
             placeholder="Your name"
             value={recipientName}
             onChange={(e) => setRecipientName(e.target.value)}
+            maxLength={100}
             style={inputStyle}
           />
           <input
@@ -150,9 +180,15 @@ export default function SlotPicker({ token }) {
             type="email"
             value={recipientEmail}
             onChange={(e) => setRecipientEmail(e.target.value)}
+            maxLength={254}
             style={inputStyle}
           />
         </div>
+        {inputError && (
+          <p style={{ color: '#dc2626', fontSize: 12, marginTop: 6, marginBottom: 0 }}>
+            {inputError}
+          </p>
+        )}
       </div>
 
       {/* Slot list */}

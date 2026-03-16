@@ -2,6 +2,12 @@ import { useReducer, useCallback, useEffect, useRef } from 'react';
 import { fetchAvailableSlots, createCalendarEvent, fetchCurrentUser, createBooking } from '../utils/api';
 import { buildGmailMailtoWithLink, buildEmailDraftWithLink } from '../utils/emailTemplate';
 
+// ─── Feature flags ────────────────────────────────────────────────────────────
+// Set to false to disable the external-participant flow entirely.
+// When false: the internal/external question is skipped, "Draft External Email"
+// is never shown, and the booking-link path is unreachable from the chat UI.
+export const ENABLE_EXTERNAL_PARTICIPANTS = true;
+
 // ─── Message helpers ─────────────────────────────────────────────────────────
 
 let msgId = 0;
@@ -54,7 +60,7 @@ function formatDateForConfirm(d) {
 
 // ─── Steps ───────────────────────────────────────────────────────────────────
 // IDLE → CONFIRM_PARTICIPANTS → PARTICIPANTS(edit) → DURATION → TIME_RANGE
-// → CONFIRM_YEAR? → EXTERNAL → LOADING → SLOTS_SHOWN
+// → CONFIRM_YEAR? → LOADING → SLOTS_SHOWN → EXTERNAL
 // → CONFIRM_WHICH / DRAFT_EMAIL → DONE
 
 const STEPS = {
@@ -64,9 +70,9 @@ const STEPS = {
   DURATION: 'DURATION',
   TIME_RANGE: 'TIME_RANGE',
   CONFIRM_YEAR: 'CONFIRM_YEAR',
-  EXTERNAL: 'EXTERNAL',
   LOADING: 'LOADING',
   SLOTS_SHOWN: 'SLOTS_SHOWN',
+  EXTERNAL: 'EXTERNAL',
   CONFIRM_WHICH: 'CONFIRM_WHICH',
   DRAFT_EMAIL: 'DRAFT_EMAIL',
   DONE: 'DONE',
@@ -87,6 +93,8 @@ const initialState = {
     searchStart: null,
     searchEnd: null,
     hasExternalParticipants: null,
+    nextWindowStart: null, // ISO string: start of the next 2-week skip window after a failed search
+    nextWindowEnd: null,   // ISO string: end of the next 2-week skip window
   },
   slots: [],
   durationMins: 60,
@@ -113,6 +121,28 @@ function reducer(state, action) {
 
     case 'SET_CURRENT_USER':
       return { ...state, currentUser: action.payload };
+
+    case 'UPDATE_MESSAGE':
+      return {
+        ...state,
+        messages: state.messages.map((m) =>
+          m.id === action.payload.id ? { ...m, ...action.payload.updates } : m
+        ),
+      };
+
+    case 'UPDATE_LAST_EXTERNAL_MSG': {
+      // Find the most recent message with showExternalButtons and replace it
+      // with showSlotActions (and the correct isExternal flag)
+      let updated = false;
+      const newMessages = [...state.messages].reverse().map((m) => {
+        if (!updated && m.showExternalButtons) {
+          updated = true;
+          return { ...m, showExternalButtons: false, showSlotActions: true, isExternal: action.payload.isExternal };
+        }
+        return m;
+      }).reverse();
+      return { ...state, messages: newMessages };
+    }
 
     case 'RESET':
       return {
@@ -164,7 +194,14 @@ export function useChatFlow() {
       // rawInput may be a string or a structured { email, name, optional }[] array
       const isStructured = Array.isArray(rawInput);
       const input = isStructured ? '' : rawInput.trim();
-      if (!isStructured && !input) return;
+      // Empty Enter on optional steps: TIME_RANGE skips, DURATION uses default
+      if (!isStructured && !input) {
+        if (state.step === STEPS.TIME_RANGE) {
+          skipTimeRange();
+        }
+        // DURATION falls through to the case below which defaults to '1h'
+        if (state.step !== STEPS.DURATION) return;
+      }
 
       // Build a readable user message
       if (isStructured) {
@@ -194,10 +231,12 @@ export function useChatFlow() {
             }));
           } else {
             // Fallback: plain text (e.g. from RESET message flow)
+            // (M12): use a proper email regex rather than includes('@')
+            const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
             const typed = input
               .split(/[,;\s]+/)
               .map((e) => e.trim().toLowerCase())
-              .filter((e) => e.includes('@'));
+              .filter((e) => EMAIL_RE.test(e));
             structured = typed.map((email) => ({ email, optional: false }));
           }
 
@@ -238,13 +277,7 @@ export function useChatFlow() {
           if (!input || input.toLowerCase() === 'skip') {
             // User skipped — use next 2 weeks
             dispatch({ type: 'SET_FORM', payload: { searchStart: null, searchEnd: null } });
-            dispatch({ type: 'SET_STEP', payload: STEPS.EXTERNAL });
-            addMessage(
-              botMsg(
-                'Does this meeting include external participants (outside your organization) whose availability you do not have?',
-                { showExternalButtons: true }
-              )
-            );
+            await fetchAndShowSlots({ searchStart: null, searchEnd: null });
             break;
           }
 
@@ -303,18 +336,12 @@ export function useChatFlow() {
               )
             );
           } else {
-            dispatch({ type: 'SET_STEP', payload: STEPS.EXTERNAL });
             addMessage(botMsg(
               isSingleDay
                 ? `Got it — searching on ${rangeLabel}.`
                 : `Got it — searching from ${rangeLabel}.`
             ));
-            addMessage(
-              botMsg(
-                'Does this meeting include external participants (outside your organization) whose availability you do not have?',
-                { showExternalButtons: true }
-              )
-            );
+            await fetchAndShowSlots({ searchStart: s.toISOString(), searchEnd: e.toISOString() });
           }
           break;
         }
@@ -325,13 +352,7 @@ export function useChatFlow() {
           const confirmed = yn.startsWith('y') || yn === 'yes' || yn === 'correct';
           if (confirmed) {
             // User says the range is correct even though it's in the past — proceed
-            dispatch({ type: 'SET_STEP', payload: STEPS.EXTERNAL });
-            addMessage(
-              botMsg(
-                'Does this meeting include external participants (outside your organization) whose availability you do not have?',
-                { showExternalButtons: true }
-              )
-            );
+            await fetchAndShowSlots({ searchStart: state.form.searchStart, searchEnd: state.form.searchEnd });
           } else {
             // Ask them to re-enter with a year
             dispatch({ type: 'SET_STEP', payload: STEPS.TIME_RANGE });
@@ -352,6 +373,8 @@ export function useChatFlow() {
           handleExternalAnswer(isExternal);
           break;
         }
+
+        // (EXTERNAL is now answered after slots are shown — see handleExternalAnswer)
 
         // ── Step 5: User picks a slot number ────────────────────────────────
         case STEPS.CONFIRM_WHICH: {
@@ -408,7 +431,7 @@ export function useChatFlow() {
 
   // ── Button: Remove self from participants ────────────────────────────────────
   const handleRemoveSelf = useCallback(() => {
-    const updated = state.form.participants.filter((e) => e !== state.currentUser?.email);
+    const updated = state.form.participants.filter((e) => e.email !== state.currentUser?.email);
     if (updated.length === 0) {
       addMessage(botMsg('You need at least one participant. Please add at least one email address.'));
       return;
@@ -417,7 +440,7 @@ export function useChatFlow() {
     addMessage(userMsg("Remove me from the participants"));
     addMessage(
       botMsg(
-        `Removed. Remaining participants:\n${updated.map((e) => `• ${e}`).join('\n')}\n\nAnyone else to add, or shall I confirm this list?`,
+        `Removed. Remaining participants:\n${updated.map((e) => `• ${e.email}`).join('\n')}\n\nAnyone else to add, or shall I confirm this list?`,
         {
           inputHint: 'e.g. alice@company.com, or press Confirm',
           showConfirmParticipants: true,
@@ -427,35 +450,50 @@ export function useChatFlow() {
     );
   }, [state.form.participants, state.currentUser]); // eslint-disable-line
 
-  // ── Button: Yes/No external participants ────────────────────────────────────
-  const handleExternalAnswer = useCallback(
-    async (isExternal) => {
-      dispatch({ type: 'SET_FORM', payload: { hasExternalParticipants: isExternal } });
-      addMessage(userMsg(isExternal ? 'Yes — External Participants' : 'Internal Only'));
-
+  // ── Fetch available slots and show them with the internal/external question ──
+  // searchStart / searchEnd override state.form if provided (for fresh values before dispatch settles)
+  const fetchAndShowSlots = useCallback(
+    async ({ searchStart: overrideStart, searchEnd: overrideEnd } = {}) => {
       dispatch({ type: 'SET_STEP', payload: STEPS.LOADING });
       dispatch({ type: 'SET_LOADING', payload: true });
       addMessage(botMsg('Checking calendars for available time slots...'));
 
       try {
-        const { participants, durationStr, searchStart, searchEnd } = state.form;
-        // freebusy API only needs email strings
+        const { participants, durationStr, searchStart: formStart, searchEnd: formEnd } = state.form;
+        const resolvedStart = overrideStart !== undefined ? overrideStart : formStart;
+        const resolvedEnd   = overrideEnd   !== undefined ? overrideEnd   : formEnd;
         const participantEmails = participants.map((p) => p.email);
         const result = await fetchAvailableSlots({
           participants: participantEmails,
           durationStr,
-          searchStart: searchStart || undefined,
-          searchEnd: searchEnd || undefined,
+          searchStart: resolvedStart || undefined,
+          searchEnd:   resolvedEnd   || undefined,
           timeZone: state.timeZone,
         });
 
         dispatch({ type: 'SET_LOADING', payload: false });
 
         if (!result.slots || result.slots.length === 0) {
+          // The window that was just searched ended at resolvedEnd (or now+14d if null)
+          const searchedEnd = resolvedEnd
+            ? new Date(resolvedEnd)
+            : new Date(Date.now() + 14 * 24 * 60 * 60 * 1000);
+          // Next skip window starts the day after the searched window ended
+          const nextStart = new Date(searchedEnd.getTime() + 24 * 60 * 60 * 1000);
+          nextStart.setHours(0, 0, 0, 0);
+          const nextEnd = new Date(nextStart.getTime() + 14 * 24 * 60 * 60 * 1000);
+          nextEnd.setHours(23, 59, 59, 999);
+          const nextStartIso = nextStart.toISOString();
+          const nextEndIso   = nextEnd.toISOString();
+          const nextLabel = nextStart.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+            + ' – '
+            + nextEnd.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+
+          dispatch({ type: 'SET_FORM', payload: { nextWindowStart: nextStartIso, nextWindowEnd: nextEndIso } });
           dispatch({ type: 'SET_STEP', payload: STEPS.TIME_RANGE });
           addMessage(
             botMsg(
-              'No available time slots were found in that date range. Please enter a new date range to try again, or press Skip to search the next 2 weeks.',
+              `No available time slots were found in that date range. Please enter a new date range to try again, or skip to search the following 2 weeks (${nextLabel}).`,
               { showRetryDateRange: true, inputHint: 'e.g. Mar 10 – Mar 20', optional: true }
             )
           );
@@ -463,27 +501,58 @@ export function useChatFlow() {
         }
 
         dispatch({ type: 'SET_SLOTS', payload: result });
-        dispatch({ type: 'SET_STEP', payload: STEPS.SLOTS_SHOWN });
 
         const slotList = result.slots
           .map((s) => `**${s.index}.** ${s.label}`)
           .join('\n');
 
-        addMessage(
-          botMsg(
-            `Here are the first ${result.slots.length} available slot(s) for all participants:\n\n${slotList}`,
-            { showSlotActions: true, isExternal }
-          )
-        );
+        if (ENABLE_EXTERNAL_PARTICIPANTS) {
+          dispatch({ type: 'SET_STEP', payload: STEPS.EXTERNAL });
+          addMessage(
+            botMsg(
+              `Here are the first ${result.slots.length} available slot(s) for all participants:\n\n${slotList}\n\nDoes this meeting include external participants (outside your organization) whose availability you do not have?`,
+              { showExternalButtons: true }
+            )
+          );
+        } else {
+          // External flow disabled — go straight to slot actions (internal only)
+          dispatch({ type: 'SET_STEP', payload: STEPS.SLOTS_SHOWN });
+          addMessage(
+            botMsg(
+              `Here are the first ${result.slots.length} available slot(s) for all participants:\n\n${slotList}`,
+              { showSlotActions: true, isExternal: false }
+            )
+          );
+        }
       } catch (err) {
+        // (M8): do not reflect err.message into the UI — server error
+        // strings could contain internal details. Log to console for debugging.
+        console.error('[fetchAndShowSlots]', err);
         dispatch({ type: 'SET_LOADING', payload: false });
         dispatch({ type: 'SET_STEP', payload: STEPS.ERROR });
         addMessage(
-          botMsg(`Something went wrong: ${err.message}\n\nPlease try again or contact IT support.`)
+          botMsg('Something went wrong while fetching available slots. Please try again or contact IT support.')
         );
       }
     },
     [state.form, state.timeZone] // eslint-disable-line
+  );
+
+  // ── Button: Yes/No external participants (shown after slots) ─────────────────
+  const handleExternalAnswer = useCallback(
+    (isExternal) => {
+      dispatch({ type: 'SET_FORM', payload: { hasExternalParticipants: isExternal } });
+      addMessage(userMsg(isExternal ? 'Yes — External Participants' : 'Internal Only'));
+      dispatch({ type: 'SET_STEP', payload: STEPS.SLOTS_SHOWN });
+
+      // Find the slots message (the one with showExternalButtons) and swap its
+      // buttons to the appropriate slot-action buttons
+      dispatch({
+        type: 'UPDATE_LAST_EXTERNAL_MSG',
+        payload: { isExternal },
+      });
+    },
+    [] // eslint-disable-line
   );
 
   // ── Confirm a specific slot ──────────────────────────────────────────────────
@@ -509,15 +578,28 @@ export function useChatFlow() {
           .map(({ email, optional }) => optional ? `${email} (optional)` : email)
           .join(', ');
 
+        // (G4): validate meetLink before interpolating into the chat
+        // message — it comes from the Google Calendar API response and could
+        // theoretically be a non-https URI. Only embed if it starts with https://.
+        const safeMeetLink = typeof result.meetLink === 'string' && /^https:\/\//.test(result.meetLink)
+          ? result.meetLink
+          : null;
+        // (R1-A4): validate htmlLink from the API response before storing in state —
+        // mirrors the safeMeetLink guard above.
+        const safeHtmlLink = typeof result.htmlLink === 'string' && /^https:\/\//.test(result.htmlLink)
+          ? result.htmlLink
+          : null;
         addMessage(
           botMsg(
-            `Calendar invite created successfully!\n\n**Time:** ${slot.label}\n**Attendees:** ${attendeeList}\n\nAll participants will receive an email invite.${result.meetLink ? `\n\n**Google Meet link:** ${result.meetLink}` : ''}`,
-            { showCalendarLink: result.htmlLink, showRestart: true }
+            `Calendar invite created successfully!\n\n**Time:** ${slot.label}\n**Attendees:** ${attendeeList}\n\nAll participants will receive an email invite.${safeMeetLink ? `\n\n**Google Meet link:** ${safeMeetLink}` : ''}`,
+            { showCalendarLink: safeHtmlLink, showRestart: true }
           )
         );
       } catch (err) {
+        // (M8): do not reflect err.message into the UI
+        console.error('[confirmSlot]', err);
         dispatch({ type: 'SET_LOADING', payload: false });
-        addMessage(botMsg(`Failed to create event: ${err.message}`));
+        addMessage(botMsg('Failed to create the calendar event. Please try again or contact IT support.'));
       }
     },
     [state.slots, state.form, state.timeZone] // eslint-disable-line
@@ -556,7 +638,23 @@ export function useChatFlow() {
 
       dispatch({ type: 'SET_LOADING', payload: false });
 
-      const bookingUrl = `${window.location.origin}/book/${token}`;
+      // Note: validate token is a 64-char hex string before embedding in URL.
+      // The server always returns a 256-bit hex token; any other value is unexpected
+      // and could indicate a compromised response or logic error.
+      if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) {
+        console.error('[handleDraftEmail] Unexpected token format from server');
+        addMessage(botMsg('Failed to generate booking link. Please try again or contact IT support.'));
+        return;
+      }
+
+      // (F9): assert https:// so an http:// origin (e.g. local dev)
+      // never produces a booking URL that bypasses safeHref() silently in the
+      // UI but still ends up in the clipboard via the draft text string.
+      const origin = window.location.origin;
+      if (!origin.startsWith('https://')) {
+        console.warn('[handleDraftEmail] Non-HTTPS origin — booking URL may not render in UI:', origin);
+      }
+      const bookingUrl = `${origin}/book/${token}`;
 
       const mailtoUrl = buildGmailMailtoWithLink({
         bookingUrl,
@@ -584,36 +682,40 @@ export function useChatFlow() {
         )
       );
     } catch (err) {
+      // (M8): do not reflect err.message into the UI
+      console.error('[handleDraftEmail]', err);
       dispatch({ type: 'SET_LOADING', payload: false });
-      addMessage(botMsg(`Failed to generate booking link: ${err.message}`));
+      addMessage(botMsg('Failed to generate the booking link. Please try again or contact IT support.'));
     }
   }, [state.slots, state.durationMins, state.form, state.timeZone, state.currentUser]); // eslint-disable-line
 
   // ── Skip optional time range ────────────────────────────────────────────────
+  // On the first skip (no prior failed search), searches now → now+14d (server default).
+  // On subsequent skips after a failed search, advances to the next 2-week window.
   const skipTimeRange = useCallback(() => {
-    dispatch({ type: 'SET_FORM', payload: { searchStart: null, searchEnd: null } });
-    dispatch({ type: 'SET_STEP', payload: STEPS.EXTERNAL });
-    addMessage(userMsg('Use next 2 weeks'));
-    addMessage(
-      botMsg(
-        'Does this meeting include external participants (outside your organization) whose availability you do not have?',
-        { showExternalButtons: true }
-      )
-    );
-  }, []); // eslint-disable-line
+    const { nextWindowStart, nextWindowEnd } = state.form;
+    if (nextWindowStart) {
+      // Advancing past a window that had no slots
+      const label = new Date(nextWindowStart).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+        + ' – '
+        + new Date(nextWindowEnd).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+      addMessage(userMsg(`Skip — search ${label}`));
+      dispatch({ type: 'SET_FORM', payload: { searchStart: nextWindowStart, searchEnd: nextWindowEnd, nextWindowStart: null, nextWindowEnd: null } });
+      fetchAndShowSlots({ searchStart: nextWindowStart, searchEnd: nextWindowEnd });
+    } else {
+      // First skip — use server default (now + 2 weeks)
+      addMessage(userMsg('Use next 2 weeks'));
+      dispatch({ type: 'SET_FORM', payload: { searchStart: null, searchEnd: null } });
+      fetchAndShowSlots({ searchStart: null, searchEnd: null });
+    }
+  }, [state.form.nextWindowStart, state.form.nextWindowEnd, fetchAndShowSlots]); // eslint-disable-line
 
   // ── Button: Year confirmation ────────────────────────────────────────────────
   const handleYearConfirm = useCallback(
     (confirmed) => {
       addMessage(userMsg(confirmed ? 'Yes, that\'s correct' : 'No, let me re-enter'));
       if (confirmed) {
-        dispatch({ type: 'SET_STEP', payload: STEPS.EXTERNAL });
-        addMessage(
-          botMsg(
-            'Does this meeting include external participants (outside your organization) whose availability you do not have?',
-            { showExternalButtons: true }
-          )
-        );
+        fetchAndShowSlots({ searchStart: state.form.searchStart, searchEnd: state.form.searchEnd });
       } else {
         dispatch({ type: 'SET_STEP', payload: STEPS.TIME_RANGE });
         addMessage(
@@ -624,7 +726,7 @@ export function useChatFlow() {
         );
       }
     },
-    [] // eslint-disable-line
+    [state.form.searchStart, state.form.searchEnd, fetchAndShowSlots] // eslint-disable-line
   );
 
   const reset = useCallback(() => dispatch({ type: 'RESET' }), []);

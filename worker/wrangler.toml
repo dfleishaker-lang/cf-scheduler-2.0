@@ -8,13 +8,83 @@ account_id = "7d24e6884b8a5d15aaebe3d780fd768e"
 [[kv_namespaces]]
 binding = "BOOKINGS_KV"
 id = "a71eec7bd7684806a298c0079a7ead6c"
-preview_id = "a71eec7bd7684806a298c0079a7ead6c"
+# (M9): preview uses a dedicated namespace so wrangler dev/preview never
+# reads or writes production booking data
+preview_id = "4f042ce313b14517b6df0bd63a622138"
 
 # KV namespace for per-user Google OAuth refresh tokens
 [[kv_namespaces]]
 binding = "OAUTH_KV"
 id = "48141728a4e744b3af57f69363135967"
-preview_id = "48141728a4e744b3af57f69363135967"
+# (M9): preview uses a dedicated namespace so wrangler dev/preview never
+# touches production OAuth tokens
+preview_id = "d9c1c8311cd9432b9b4421e0a58592e5"
+
+# Rate limiting — native sliding window counters, no KV required (fixes M1)
+# namespace_id values are arbitrary positive integers unique to this account
+# (R1-C10): rate limit booking creation — prevents flooding KV with booking records.
+[[ratelimits]]
+name = "RL_BOOKING_CREATE"
+namespace_id = "1007"
+[ratelimits.simple]
+limit = 10
+period = 60
+
+[[ratelimits]]
+name = "RL_BOOKING_GET"
+namespace_id = "1001"
+[ratelimits.simple]
+limit = 30
+period = 60
+
+[[ratelimits]]
+name = "RL_BOOKING_CONFIRM"
+namespace_id = "1002"
+[ratelimits.simple]
+limit = 5
+period = 60
+
+# (Q5): rate limit authenticated calendar and user endpoints.
+# available-slots triggers up to 60 outbound Google API calls; a tight loop
+# from a valid session could exhaust per-user Google quota for all users.
+[[ratelimits]]
+name = "RL_CALENDAR_SLOTS"
+namespace_id = "1003"
+[ratelimits.simple]
+limit = 10
+period = 60
+
+[[ratelimits]]
+name = "RL_CALENDAR_CREATE"
+namespace_id = "1004"
+[ratelimits.simple]
+limit = 5
+period = 60
+
+[[ratelimits]]
+name = "RL_USERS_SEARCH"
+namespace_id = "1005"
+[ratelimits.simple]
+limit = 20
+period = 60
+
+[[ratelimits]]
+name = "RL_USERS_FREQUENT"
+namespace_id = "1006"
+[ratelimits.simple]
+limit = 5
+period = 60
+
+# Durable Object for atomic booking confirmation locks (F3 fix)
+# One DO instance is created per booking token — serialises concurrent confirms
+# so the check-and-set is truly atomic (no KV read-modify-write race).
+[[durable_objects.bindings]]
+name       = "BOOKING_LOCK"
+class_name = "BookingLock"
+
+[[migrations]]
+tag         = "v1"
+new_classes = ["BookingLock"]
 
 # Secrets (set via `wrangler secret put <NAME>`):
 #   GOOGLE_CLIENT_ID
@@ -31,3 +101,8 @@ CLIENT_URL = "https://smart-meeting-scheduler.pages.dev"
 [env.preview]
 [env.preview.vars]
 CLIENT_URL = "http://localhost:5173"
+# (E): the F3 guard in auth.js checks ENVIRONMENT !== 'development' to
+# decide whether to enforce https:// on CLIENT_URL.  Without this var the check
+# fires in preview/dev (ENVIRONMENT is undefined → !== 'development' is true),
+# permanently blocking OAuth in non-production deployments.
+ENVIRONMENT = "development"

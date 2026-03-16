@@ -5,14 +5,24 @@ import ParticipantInput from './components/ParticipantInput';
 import MessageActions from './components/MessageActions';
 import TypingIndicator from './components/TypingIndicator';
 import SlotPicker from './components/SlotPicker';
-import { useChatFlow } from './hooks/useChatFlow';
+import { useChatFlow, ENABLE_EXTERNAL_PARTICIPANTS } from './hooks/useChatFlow';
+
+// FIX (N13): define OAUTH_ERROR_MESSAGES once at module level so the URL-param
+// path (useEffect on mount) and the postMessage path (onMessage handler) always
+// use the same copy. Previously the object was duplicated in both places, so a
+// future change to error copy or a new error code required two edits.
+const OAUTH_ERROR_MESSAGES = {
+  access_denied: 'You declined to grant calendar access. Please try again and allow access to continue.',
+  invalid_grant: 'Your sign-in session has expired. Please try again.',
+  'Authentication failed. Please try again.': 'Authentication failed. Please try again.',
+};
 
 // ── Simple hash-based router ──────────────────────────────────────────────────
 // /book/<token>  → SlotPicker
 // everything else → Chat
 function useRoute() {
   const path = window.location.pathname;
-  const match = path.match(/^\/book\/([a-f0-9]{32})$/);
+  const match = path.match(/^\/book\/([a-f0-9]{64})$/);
   return match ? { page: 'book', token: match[1] } : { page: 'chat' };
 }
 
@@ -20,8 +30,10 @@ function useRoute() {
 function useAuthGate() {
   const [status, setStatus] = useState('loading'); // 'loading' | 'ok' | 'needs_oauth' | 'error'
   const [oauthError, setOauthError] = useState(null);
-  const [errorDetail, setErrorDetail] = useState('');
 
+  // Note: errorDetail previously included data.error from server responses
+  // and network error messages (err.message), leaking internal details to the UI.
+  // The ErrorScreen now shows a generic message; detail is logged to console only.
   const checkMe = () =>
     fetch('/api/me')
       .then(async (res) => {
@@ -30,13 +42,30 @@ function useAuthGate() {
         if (res.status === 401 && data.error === 'oauth_required') {
           setStatus('needs_oauth');
         } else {
-          setErrorDetail(`Authentication error (${res.status}): ${data.error || 'Unknown'}`);
+          console.error(`[Auth] /api/me failed: ${res.status} ${data.error || ''}`);
           setStatus('error');
         }
       })
-      .catch((err) => { setErrorDetail(`Network error: ${err.message}`); setStatus('error'); });
+      .catch((err) => { console.error('[Auth] Network error:', err.message); setStatus('error'); });
 
-  useEffect(() => { checkMe(); }, []);
+  // FIX (K): when startOAuth's popup is blocked, _worker.js falls back to a
+  // full-page redirect to /api/oauth/google.  On return the callback writes
+  // /?oauthError=… into the URL.  Without this effect the param is never read
+  // and the user sees no error message on the popup-blocked path.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const rawError = params.get('oauthError');
+    if (rawError) {
+      const friendlyError = OAUTH_ERROR_MESSAGES[rawError]
+        ?? 'Sign-in failed. Please try again or contact support if the problem persists.';
+      setOauthError(friendlyError);
+      setStatus('needs_oauth');
+      // Remove the param from the URL so a page-reload doesn't re-show the error.
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, []); // eslint-disable-line
+
+  useEffect(() => { checkMe(); }, []); // eslint-disable-line
 
   // Open Google OAuth in a popup — keeps the parent page on pages.dev the whole
   // time so Cloudflare Access never sees a domain switch (no device ID mismatch).
@@ -44,56 +73,97 @@ function useAuthGate() {
     const popup = window.open('/api/oauth/google', 'google-oauth',
       'width=520,height=620,left=200,top=100,resizable=yes,scrollbars=yes');
 
-    // If popup was blocked, fall back to full-page redirect
+    // If popup was blocked, fall back to full-page redirect.
+    // L11: use replace() so the OAuth callback URL (which contains ?code=...)
+    // is not added to the browser history stack.
     if (!popup || popup.closed) {
-      window.location.href = '/api/oauth/google';
+      window.location.replace('/api/oauth/google');
       return;
     }
 
-    const cleanup = (poll) => {
+    // (H5): capture window.location.origin at the moment the listener is
+    // registered — this is the correct expected origin because the popup is opened
+    // to /api/oauth/google which is same-origin, so its postMessage always comes
+    // from this origin. Using a hardcoded string breaks preview deployments and
+    // will silently fail if the domain ever changes. Capturing at registration
+    // time (not message receipt) is safe: an attacker cannot change
+    // window.location.origin between listener setup and message dispatch.
+    const EXPECTED_ORIGIN = window.location.origin;
+
+    let poll; // declared before onMessage so cleanup closure can reference it
+
+    const cleanup = () => {
       clearInterval(poll);
       window.removeEventListener('message', onMessage);
     };
 
-    const EXPECTED_ORIGIN = 'https://smart-meeting-scheduler.pages.dev';
     const onMessage = (event) => {
-      // Reject messages from any origin other than our own pages.dev domain.
-      // This prevents a malicious page from spoofing oauth_complete.
-      if (event.origin !== EXPECTED_ORIGIN && event.origin !== window.location.origin) return;
+      if (event.origin !== EXPECTED_ORIGIN) return;
+      // (P9): verify event.source is the popup window we opened, not
+      // any other same-origin frame or window (e.g. an injected iframe) that
+      // could post 'oauth_complete' to trigger checkMe() without real auth.
+      if (event.source !== popup) return;
       if (event.data === 'oauth_complete') {
-        cleanup(poll);
+        cleanup();
         popup?.close();
         setStatus('loading');
         checkMe();
       } else if (typeof event.data === 'string' && event.data.startsWith('oauth_error:')) {
-        cleanup(poll);
+        cleanup();
         popup?.close();
-        setOauthError(event.data.replace('oauth_error:', ''));
+        // (L5): map raw OAuth error strings to user-friendly messages.
+        // The raw string may contain internal details such as "No refresh token —
+        // revoke app access…" or Google API error messages that should not be
+        // shown verbatim to users. Log the raw value for debugging only.
+        const rawError = event.data.replace('oauth_error:', '');
+        // (Q11): sanitize rawError before logging — it is attacker-
+        // controlled (comes from the popup postMessage payload). Strip newlines
+        // to prevent log injection and cap length to bound memory use.
+        console.warn('[OAuth] error from popup:', rawError.slice(0, 128).replace(/[\r\n]/g, ''));
+        // Map known error tokens to friendly copy; fall back to a generic message.
+        const friendlyError = OAUTH_ERROR_MESSAGES[rawError]
+          ?? 'Sign-in failed. Please try again or contact support if the problem persists.';
+        setOauthError(friendlyError);
         setStatus('needs_oauth');
       }
     };
     window.addEventListener('message', onMessage);
 
-    // Fallback: poll for popup closure in case postMessage doesn't fire
-    const poll = setInterval(() => {
+    // Fallback: poll for popup closure in case postMessage doesn't fire.
+    // Note: store the interval ID so cleanup() always clears it, including
+    // when the parent component unmounts while the popup is still open.
+    poll = setInterval(() => {
       if (popup.closed) {
-        cleanup(poll);
+        cleanup();
         checkMe();
       }
     }, 500);
+
+    // FIX (L): store cleanup in a ref so the component-level useEffect below can
+    // call it on unmount.  Without this, if the component unmounts while the popup
+    // is still open (e.g. navigation or HMR) the message listener and poll interval
+    // both leak — the listener keeps firing on the detached window and the interval
+    // keeps calling the stale checkMe closure.
+    cleanupRef.current = cleanup;
+    return cleanup;
   };
 
-  return { status, oauthError, errorDetail, startOAuth };
+  // FIX (L): register a single cleanup effect so the active listener/interval
+  // (if any) is always torn down when useAuthGate unmounts.
+  const cleanupRef = useRef(null);
+  useEffect(() => () => { cleanupRef.current?.(); }, []);
+
+  return { status, oauthError, startOAuth };
 }
 
 export default function App() {
   const route = useRoute();
-  const { status, oauthError, errorDetail, startOAuth } = useAuthGate();
+  const { status, oauthError, startOAuth } = useAuthGate();
 
   if (route.page === 'book') return <SlotPicker token={route.token} />;
   if (status === 'loading') return <LoadingScreen />;
   if (status === 'needs_oauth') return <OAuthScreen error={oauthError} onConnect={startOAuth} />;
-  if (status === 'error') return <ErrorScreen detail={errorDetail} />;
+  if (status === 'error') return <ErrorScreen />;
 
   return <ChatApp />;
 }
@@ -127,7 +197,9 @@ function ChatApp() {
     state.step === STEPS.TIME_RANGE ||
     state.step === STEPS.CONFIRM_YEAR ||
     state.step === STEPS.CONFIRM_WHICH;
-  const showSkip = state.step === STEPS.TIME_RANGE;
+  // Only show the ChatInput skip link on the initial date range prompt, not
+  // after a failed search (which shows its own Skip button via MessageActions)
+  const showSkip = state.step === STEPS.TIME_RANGE && !state.form.nextWindowStart;
   const inputPlaceholder = lastBotMsg?.inputHint || 'Type a message...';
   const inputDisabled = state.loading;
 
@@ -309,18 +381,15 @@ function OAuthScreen({ error, onConnect }) {
   );
 }
 
-function ErrorScreen({ detail }) {
+function ErrorScreen() {
+  // Note: no server-provided detail is rendered — status codes and
+  // data.error strings from /api/me are logged to console only, not shown here.
   return (
     <AppShell>
       <div style={{ textAlign: 'center', color: '#64748b' }}>
         <div style={{ fontSize: 32, marginBottom: 12 }}>⚠️</div>
         <div style={{ fontWeight: 600, marginBottom: 8 }}>Unable to connect</div>
         <p style={{ fontSize: 14 }}>Could not reach the Smart Meeting Scheduler service. Please try again later.</p>
-        {detail && (
-          <div style={{ background: '#f8faff', border: '1px solid #e2e8f0', borderRadius: 8, padding: '10px 14px', marginTop: 12, fontSize: 12, color: '#64748b', textAlign: 'left', wordBreak: 'break-word' }}>
-            {detail}
-          </div>
-        )}
         <button
           onClick={() => window.location.reload()}
           style={{ marginTop: 16, padding: '10px 24px', background: '#ea580c', color: '#fff', border: 'none', borderRadius: 8, cursor: 'pointer', fontWeight: 600 }}
@@ -338,12 +407,12 @@ const STEP_LABELS = [
   { key: 'PARTICIPANTS', label: 'Participants' },
   { key: 'DURATION',     label: 'Duration' },
   { key: 'TIME_RANGE',   label: 'Date Range' },
-  { key: 'EXTERNAL',     label: 'Meeting Type' },
   { key: 'SLOTS_SHOWN',  label: 'Time Slots' },
+  ...(ENABLE_EXTERNAL_PARTICIPANTS ? [{ key: 'EXTERNAL', label: 'Meeting Type' }] : []),
   { key: 'DONE',         label: 'Confirmed' },
 ];
 
-const STEP_ORDER = ['PARTICIPANTS', 'DURATION', 'TIME_RANGE', 'CONFIRM_YEAR', 'EXTERNAL', 'SLOTS_SHOWN', 'CONFIRM_WHICH', 'DRAFT_EMAIL', 'DONE'];
+const STEP_ORDER = ['PARTICIPANTS', 'DURATION', 'TIME_RANGE', 'CONFIRM_YEAR', 'LOADING', 'SLOTS_SHOWN', 'EXTERNAL', 'CONFIRM_WHICH', 'DRAFT_EMAIL', 'DONE'];
 
 function StepProgress({ step, STEPS }) {
   const currentIndex = STEP_ORDER.indexOf(step);
@@ -362,7 +431,7 @@ function StepProgress({ step, STEPS }) {
       {STEP_LABELS.map((s, i) => {
         const stepIndex = STEP_ORDER.indexOf(s.key);
         const isDone = currentIndex > stepIndex;
-        const isActive = currentIndex === stepIndex || (s.key === 'SLOTS_SHOWN' && (step === 'CONFIRM_WHICH' || step === 'DRAFT_EMAIL'));
+        const isActive = currentIndex === stepIndex || (s.key === 'SLOTS_SHOWN' && ((ENABLE_EXTERNAL_PARTICIPANTS && step === 'EXTERNAL') || step === 'CONFIRM_WHICH' || step === 'DRAFT_EMAIL'));
 
         return (
           <React.Fragment key={s.key}>

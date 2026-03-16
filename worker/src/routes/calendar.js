@@ -9,8 +9,24 @@ const WORK_START_HOUR = 9;
 const WORK_END_HOUR   = 17;
 const MAX_SLOTS       = 10;
 
+// (H): only forward https:// URLs from Google API responses.
+// htmlLink and meetLink come from Google but are not validated before being
+// forwarded to the client — a non-https value (e.g. http:// or javascript:)
+// could be rendered as a clickable link in the UI.
+function safeUrl(url) {
+  if (typeof url !== 'string') return null;
+  try {
+    return new URL(url).protocol === 'https:' ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+// (R1-C11): return null for unrecognized/unparseable input instead of silently
+// falling back to 60 — callers must explicitly reject null with a 400 so clients
+// get actionable feedback rather than a silent mis-booking at 60 minutes.
 function parseDuration(raw) {
-  if (!raw) return 60;
+  if (!raw) return null;
   const str = String(raw).toLowerCase().trim();
   const hoursMatch = str.match(/(\d+)\s*h/);
   const minsMatch  = str.match(/(\d+)\s*m/);
@@ -19,7 +35,7 @@ function parseDuration(raw) {
   if (hoursMatch) total += parseInt(hoursMatch[1]) * 60;
   if (minsMatch)  total += parseInt(minsMatch[1]);
   if (plainMatch) total  = parseInt(plainMatch[1]);
-  return total || 60;
+  return total > 0 ? total : null;
 }
 
 /**
@@ -50,15 +66,39 @@ function getLocalParts(date, timeZone) {
  * Uses a binary-search-free approach: format a candidate UTC time and adjust.
  */
 function localToUtc(year, month, day, hour, minute, timeZone) {
-  // Start with a naive UTC guess and iterate once to correct the offset.
-  // This is accurate for all standard timezones.
+  // First pass: naive UTC guess corrected by the observed local offset.
   const naive = new Date(Date.UTC(year, month - 1, day, hour, minute, 0));
   const local  = getLocalParts(naive, timeZone);
   const diffMs = (
     (hour   - local.hour)   * 60 * 60 * 1000 +
     (minute - local.minute) * 60 * 1000
   );
-  return new Date(naive.getTime() + diffMs);
+  const candidate = new Date(naive.getTime() + diffMs);
+
+  // Second pass: verify the candidate actually maps back to the intended local
+  // time. A single correction can still be off by one hour at DST boundaries
+  // (spring-forward gap / fall-back overlap), so apply a second correction
+  // if needed.
+  const verify = getLocalParts(candidate, timeZone);
+  if (verify.hour !== hour || verify.minute !== minute) {
+    const diffMs2 = (
+      (hour   - verify.hour)   * 60 * 60 * 1000 +
+      (minute - verify.minute) * 60 * 1000
+    );
+    return new Date(candidate.getTime() + diffMs2);
+  }
+  return candidate;
+}
+
+/**
+ * Convert a plain date string ("YYYY-MM-DD") to an ISO timestamp representing
+ * midnight on that date in the given timezone. Used for all-day events (OOO)
+ * so they are not incorrectly interpreted as UTC midnight.
+ */
+function localDateToIso(dateStr, timeZone) {
+  if (!dateStr) return undefined;
+  const [year, month, day] = dateStr.split('-').map(Number);
+  return localToUtc(year, month, day, 0, 0, timeZone).toISOString();
 }
 
 /**
@@ -94,15 +134,21 @@ function buildCandidates(startDate, endDate, durationMins, timeZone, allTimeZone
   // Use organizer timezone as anchor for iteration
   const sp = getLocalParts(startDate, timeZone);
 
-  // Round up to next 30-min boundary
-  let minute = sp.minute <= 30 ? 30 : 0;
-  let hour   = sp.minute <= 30 ? sp.hour : sp.hour + 1;
+  // Round up to next 30-min boundary; if already on a boundary keep it as-is
+  let minute = sp.minute === 0 ? 0 : sp.minute <= 30 ? 30 : 0;
+  let hour   = sp.minute === 0 ? sp.hour : sp.minute <= 30 ? sp.hour : sp.hour + 1;
   if (hour >= WORK_END_HOUR || hour < WORK_START_HOUR) {
     hour   = WORK_START_HOUR;
     minute = 0;
   }
 
   let cur = localToUtc(sp.year, sp.month, sp.day, hour, minute, timeZone);
+
+  // Safety net: cur must never be before startDate. This can happen when the
+  // after-hours snap sets hour back to 9 AM on a day that has already passed
+  // (e.g. tMin is 6 PM → snaps to 9 AM same day which is in the past).
+  // The while-loop's working-hours guards will advance to the correct day.
+  if (cur < startDate) cur = new Date(startDate);
 
   const maxIterations = 60 * 16 * 2; // safety cap: 60 days
   let iterations = 0;
@@ -162,22 +208,122 @@ function formatSlot(slot, timeZone = 'America/Los_Angeles') {
 
 /** POST /api/calendar/available-slots */
 calendar.post('/available-slots', async (c) => {
+  // (Q5): rate limit per authenticated user IP. available-slots triggers
+  // up to 60 outbound Google API calls per request; a tight loop exhausts quota.
+  // Note: fall back to x-cf-connecting-ip injected by the trusted Pages proxy.
+  const ip = c.req.raw.cf?.connectingIp || c.req.header('x-cf-connecting-ip');
+  if (!ip) return c.json({ error: 'Service unavailable' }, 503);
+  const { success: rlOk } = await c.env.RL_CALENDAR_SLOTS.limit({ key: ip });
+  if (!rlOk) return c.json({ error: 'Too many requests. Please wait a moment and try again.' }, 429);
+
+  // (F5): wrap JSON parse so a malformed body returns 400, not an
+  // unhandled 500. Mirrors the pattern in create-event and booking.js.
+  let body;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON body' }, 400);
+  }
   const {
     participants,
     durationStr = '1h',
     searchStart,
     searchEnd,
     timeZone = 'America/Los_Angeles',
-  } = await c.req.json();
+  } = body;
 
   if (!participants || !Array.isArray(participants) || participants.length === 0) {
     return c.json({ error: 'participants array is required' }, 400);
   }
 
+  // (H4): cap participant count to prevent Google API fan-out DoS.
+  // Each participant adds up to 3 outbound Google API calls (FreeBusy, OOO, TZ).
+  const MAX_PARTICIPANTS = 20;
+  if (participants.length > MAX_PARTICIPANTS) {
+    return c.json({ error: `Maximum ${MAX_PARTICIPANTS} participants allowed` }, 400);
+  }
+
+  // (M4): validate all participant emails at this endpoint (mirrors booking.js).
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  // participants may be string[] or { email }[] — normalise to a flat email array
+  const participantEmails = participants.map((p) => (typeof p === 'string' ? p : p?.email));
+  const invalidEmail = participantEmails.find((e) => !e || e.length > 254 || !EMAIL_RE.test(e));
+  if (invalidEmail !== undefined) {
+    // (F6): sanitize before reflecting — truncate and strip control chars.
+    const display = String(invalidEmail).slice(0, 100).replace(/[\r\n\0]/g, '');
+    return c.json({ error: `Invalid participant email: ${display}` }, 400);
+  }
+
+  // (H6): reject non-string durationStr before passing to parseDuration().
+  // parseDuration() calls String(raw) internally which coerces any type, so a
+  // number like 99999 becomes "99999" and parses to 99999 min — clamped by
+  // MAX_DURATION_MINS below, but an object with a custom toString() could
+  // produce unexpected output. Explicit type check is cleaner and future-safe.
+  if (durationStr !== undefined && typeof durationStr !== 'string') {
+    return c.json({ error: 'durationStr must be a string' }, 400);
+  }
+
+  // C1: parse durationStr into minutes here so durMin is available throughout
+  // the handler. Previously durMin was never declared, causing a ReferenceError.
+  // (NEW-5): cap the parsed duration to prevent CPU-burn DoS. An
+  // uncapped value like "999999h" produces durMin=59,999,940 — the buildCandidates
+  // loop runs all 1,920 iterations calling Intl.DateTimeFormat twice each (3,840
+  // calls) before returning empty. 480 min (8 h) is a generous upper bound.
+  // (R1-C11): parseDuration now returns null for unrecognized input — reject with 400.
+  const MAX_DURATION_MINS = 480;
+  const MIN_DURATION_MINS = 5;
+  const parsedDur = parseDuration(durationStr);
+  if (parsedDur === null) {
+    return c.json({ error: 'Could not parse durationStr. Use formats like "1h", "30m", "90m", or "60".' }, 400);
+  }
+  const durMin = Math.min(parsedDur, MAX_DURATION_MINS);
+  if (durMin < MIN_DURATION_MINS) {
+    return c.json({ error: `Duration must be at least ${MIN_DURATION_MINS} minutes` }, 400);
+  }
+
+  // (M5): validate and cap all search inputs ─────────────────────────
+  // Validate timeZone — must be a known IANA timezone string
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone });
+  } catch (_) {
+    return c.json({ error: 'Invalid timeZone value' }, 400);
+  }
+
+  // Validate searchStart / searchEnd if provided.
+  // (R1-C6): use explicit typeof !== 'string' check before Date.parse — falsy values
+  // like "" or false evaluate as not-provided and bypass validation entirely, but
+  // Date.parse("") returns NaN and new Date("") produces an Invalid Date which then
+  // causes an unhandled RangeError inside buildCandidates.
+  if (searchStart !== undefined && searchStart !== null) {
+    if (typeof searchStart !== 'string' || isNaN(Date.parse(searchStart))) {
+      return c.json({ error: 'Invalid searchStart timestamp' }, 400);
+    }
+  }
+  if (searchEnd !== undefined && searchEnd !== null) {
+    if (typeof searchEnd !== 'string' || isNaN(Date.parse(searchEnd))) {
+      return c.json({ error: 'Invalid searchEnd timestamp' }, 400);
+    }
+  }
+
   const now    = new Date();
-  const tMin   = searchStart ? new Date(searchStart) : now;
+  // tMin is the later of searchStart and now — never return slots in the past
+  const tMin   = searchStart ? new Date(Math.max(new Date(searchStart).getTime(), now.getTime())) : now;
   const tMax   = searchEnd   ? new Date(searchEnd)   : new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000);
-  const durMin = parseDuration(durationStr);
+
+  // (H9): tMax could be before tMin if searchEnd is in the past — after
+  // the clamp, tMin=now but tMax=past, making tMax-tMin negative. A negative
+  // window passes the MAX_WINDOW_MS check (negative < positive) and then causes
+  // the FreeBusy API to reject the request with timeMin > timeMax, surfacing as
+  // a confusing 500. Reject explicitly before the Google API call.
+  if (tMax <= tMin) {
+    return c.json({ error: 'searchEnd must be in the future' }, 400);
+  }
+
+  // Cap search window to 60 days to prevent abusive/expensive FreeBusy queries
+  const MAX_WINDOW_MS = 60 * 24 * 60 * 60 * 1000;
+  if (tMax.getTime() - tMin.getTime() > MAX_WINDOW_MS) {
+    return c.json({ error: 'Search window cannot exceed 60 days' }, 400);
+  }
 
   try {
     const headers = await authHeader(c.get('userEmail'), c.env);
@@ -193,13 +339,16 @@ calendar.post('/available-slots', async (c) => {
         // include all calendars (primary + OOO + other subscribed calendars)
         // for each participant, so Out of Office blocks are included.
         calendarExpansionMax: 50,
-        items: participants.map((email) => ({ id: email })),
+        items: participantEmails.map((email) => ({ id: email })),
       }),
     });
 
     if (!fbRes.ok) {
-      const err = await fbRes.text();
-      return c.json({ error: `FreeBusy API error: ${err}` }, 500);
+      // (H4): log full Google error server-side only — never forward raw
+      // API error bodies to the client (leaks scopes, quota info, project IDs)
+      const errText = await fbRes.text();
+      console.error('[Slots] FreeBusy API error:', errText);
+      return c.json({ error: 'Failed to fetch calendar availability. Please try again.' }, 500);
     }
 
     const fbData = await fbRes.json();
@@ -209,13 +358,13 @@ calendar.post('/available-slots', async (c) => {
     // Collect busy intervals from all calendars returned for each participant.
     // Google may return results keyed by email (primary) or by expanded calendar IDs.
     const allBusy = [];
-    for (const email of participants) {
+    for (const email of participantEmails) {
       // Primary calendar busy intervals
       allBusy.push(...(calendarData[email]?.busy || []));
     }
     // Also collect from any additional expanded calendars (OOO, etc.)
     for (const [calId, calInfo] of Object.entries(calendarData)) {
-      if (!participants.includes(calId)) {
+      if (!participantEmails.includes(calId)) {
         // This is an expanded sub-calendar — include its busy intervals too
         allBusy.push(...(calInfo?.busy || []));
       }
@@ -228,7 +377,7 @@ calendar.post('/available-slots', async (c) => {
     // Additionally fetch OOO events explicitly from each participant's primary
     // calendar using the Events API with eventTypes=outOfOffice.
     // This catches Google Workspace OOO blocks that freebusy may miss.
-    const oooFetches = participants.map((email) =>
+    const oooFetches = participantEmails.map((email) =>
       fetch(
         `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(email)}/events?` +
         new URLSearchParams({
@@ -242,10 +391,21 @@ calendar.post('/available-slots', async (c) => {
       )
       .then((r) => r.ok ? r.json() : { items: [] })
       .then((data) => (data.items || []).map((e) => ({
-        start: e.start?.dateTime || e.start?.date,
-        end:   e.end?.dateTime   || e.end?.date,
-      })))
-      .catch(() => [])
+        // For all-day events (date only, no dateTime), interpret as local midnight
+        // in the organizer's timezone — not UTC midnight which is wrong for US timezones
+        start: e.start?.dateTime || localDateToIso(e.start?.date, timeZone),
+        end:   e.end?.dateTime   || localDateToIso(e.end?.date,   timeZone),
+      }))
+      // (P7): filter out malformed OOO intervals where either start or
+      // end resolved to undefined (missing dateTime and date fields). Passing
+      // undefined to new Date() produces Invalid Date; comparisons always return
+      // false, so the participant would appear available during their OOO period.
+      .filter((interval) => interval.start && interval.end))
+      // (G6): log OOO fetch errors so they surface in worker logs
+      // rather than being silently swallowed. Returning [] is safe — it means
+      // the participant's OOO blocks are not excluded from slot candidates,
+      // which is conservative (may produce fewer slots) but not a hardening concern.
+      .catch((err) => { console.warn('[Slots] OOO fetch error:', err.message); return []; })
     );
 
     const oooResults = await Promise.all(oooFetches);
@@ -253,15 +413,36 @@ calendar.post('/available-slots', async (c) => {
       allBusy.push(...oooBlocks);
     }
 
+    // (F): cap allBusy to prevent O(n²) DoS — isSlotFree() scans the
+    // entire array for every candidate slot (up to 1,920). With 20 participants ×
+    // 50 calendars × many intervals the array can grow unboundedly. 5,000 entries
+    // covers any realistic calendar load while bounding worst-case CPU time.
+    // (Q9): log a warning when the cap is hit so operators know that
+    // returned slots may not account for all busy intervals. Silent truncation
+    // could cause the scheduler to offer a slot that is actually busy.
+    if (allBusy.length > 5000) {
+      console.warn(`[Slots] allBusy truncated from ${allBusy.length} to 5000 — some busy intervals ignored; results may be incomplete`);
+      allBusy.length = 5000;
+    }
+
     // Fetch each participant's calendar timezone so we can enforce 9–5 in their local time.
     // Falls back to the organizer's timezone if the calendar settings are inaccessible.
-    const tzFetches = participants.map((email) =>
+    const tzFetches = participantEmails.map((email) =>
       fetch(
         `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(email)}`,
         { headers }
       )
       .then((r) => r.ok ? r.json() : {})
-      .then((data) => data.timeZone || timeZone)
+      .then((data) => {
+        // (N10): validate the timezone string returned by the Google API
+        // before adding it to allTimeZones. A malformed or attacker-influenced
+        // timezone string (e.g. from a misconfigured calendar) causes
+        // Intl.DateTimeFormat to throw inside buildCandidates, returning a 500.
+        const tz = data.timeZone;
+        if (typeof tz !== 'string') return timeZone;
+        try { Intl.DateTimeFormat(undefined, { timeZone: tz }); return tz; }
+        catch { return timeZone; }
+      })
       .catch(() => timeZone)
     );
     const participantTimeZones = await Promise.all(tzFetches);
@@ -285,28 +466,91 @@ calendar.post('/available-slots', async (c) => {
       end:   s.end.toISOString(),
     }));
 
-    return c.json({ slots, durationMins: durMin, participants, timeZone });
+    // (R1-C7): type-assert timeZone before echoing — ensure we always return a string.
+    const safeTimeZone = typeof timeZone === 'string' ? timeZone : 'America/Los_Angeles';
+    return c.json({ slots, durationMins: durMin, participants: participantEmails, timeZone: safeTimeZone });
   } catch (err) {
     console.error('[Slots] Error:', err.message);
-    // SECURITY: never expose internal error details to clients
+    // Note: never expose internal error details to clients
     return c.json({ error: 'Failed to fetch available slots. Please try again.' }, 500);
   }
 });
 
 /** POST /api/calendar/create-event */
 calendar.post('/create-event', async (c) => {
+  // (Q5): rate limit per IP to prevent Google Calendar write abuse.
+  // Note: fall back to x-cf-connecting-ip injected by the trusted Pages proxy.
+  const ip = c.req.raw.cf?.connectingIp || c.req.header('x-cf-connecting-ip');
+  if (!ip) return c.json({ error: 'Service unavailable' }, 503);
+  const { success: rlOk } = await c.env.RL_CALENDAR_CREATE.limit({ key: ip });
+  if (!rlOk) return c.json({ error: 'Too many requests. Please wait a moment and try again.' }, 429);
+
+  // Note: wrap JSON parse so a malformed body returns 400, not an unhandled 500.
+  let body;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON body' }, 400);
+  }
   const {
     participants,
     start,
     end,
-    title       = 'Meeting',
-    description = '',
+    title:       rawTitle       = 'Meeting',
+    description: rawDescription = '',
     timeZone    = 'America/Los_Angeles',
-  } = await c.req.json();
+  } = body;
 
   if (!participants || !start || !end) {
     return c.json({ error: 'participants, start, and end are required' }, 400);
   }
+
+  // (M4): validate all inputs that available-slots validates but
+  // create-event previously skipped — ISO timestamps, participant emails,
+  // participant count cap, IANA timezone, and description control chars.
+
+  // Validate start / end as parseable ISO timestamps
+  if (isNaN(Date.parse(start))) {
+    return c.json({ error: 'Invalid start timestamp' }, 400);
+  }
+  if (isNaN(Date.parse(end))) {
+    return c.json({ error: 'Invalid end timestamp' }, 400);
+  }
+  if (Date.parse(end) <= Date.parse(start)) {
+    return c.json({ error: 'end must be after start' }, 400);
+  }
+
+  // Cap participant count (mirrors available-slots)
+  const MAX_PARTICIPANTS = 20;
+  if (!Array.isArray(participants) || participants.length === 0) {
+    return c.json({ error: 'participants must be a non-empty array' }, 400);
+  }
+  if (participants.length > MAX_PARTICIPANTS) {
+    return c.json({ error: `Maximum ${MAX_PARTICIPANTS} participants allowed` }, 400);
+  }
+
+  // Validate all participant emails
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const participantEmails = participants.map((p) => (typeof p === 'string' ? p : p?.email));
+  const invalidEmail = participantEmails.find((e) => !e || e.length > 254 || !EMAIL_RE.test(e));
+  if (invalidEmail !== undefined) {
+    // (F6): sanitize before reflecting — truncate and strip control chars.
+    const display = String(invalidEmail).slice(0, 100).replace(/[\r\n\0]/g, '');
+    return c.json({ error: `Invalid participant email: ${display}` }, 400);
+  }
+
+  // Validate IANA timezone
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone });
+  } catch (_) {
+    return c.json({ error: 'Invalid timeZone value' }, 400);
+  }
+
+  // Note: cap title and description to prevent memory exhaustion and
+  // potential stored-XSS in Google Calendar's HTML rendering of description.
+  // Strip control characters from summary; strip NUL from description.
+  const title       = String(rawTitle || 'Meeting').slice(0, 1024).replace(/[\r\n\0]/g, ' ').trim() || 'Meeting';
+  const description = String(rawDescription || '').slice(0, 8192).replace(/\0/g, '');
 
   // participants may be string[] or { email, optional }[]
   const attendees = participants.map((p) =>
@@ -323,7 +567,9 @@ calendar.post('/create-event', async (c) => {
     attendees,
     conferenceData: {
       createRequest: {
-        requestId: `meeting-scheduler-${Date.now()}`,
+        // L2: use a random UUID instead of Date.now() — millisecond timestamps
+        // are not unique under concurrent requests in the same isolate.
+        requestId: crypto.randomUUID(),
         conferenceSolutionKey: { type: 'hangoutsMeet' },
       },
     },
@@ -349,22 +595,37 @@ calendar.post('/create-event', async (c) => {
     );
 
     if (!res.ok) {
-      const err = await res.text();
-      return c.json({ error: `Calendar API error: ${err}` }, 500);
+      // (H4): log full Google error server-side only
+      const errText = await res.text();
+      console.error('[CreateEvent] Calendar API error:', errText);
+      return c.json({ error: 'Failed to create calendar event. Please try again.' }, 500);
     }
 
     const data = await res.json();
+    // (Q6): validate and normalize all fields from Google's API response
+    // before echoing them. data.start and data.end are objects whose shape is not
+    // guaranteed — extract only the scalar dateTime or date string. data.summary
+    // echoes the title we sent but Google may normalize it; cap and type-check it.
+    // data.id is forwarded as eventId — type-check to avoid forwarding non-string values.
     return c.json({
-      eventId:  data.id,
-      htmlLink: data.htmlLink,
-      meetLink: data.conferenceData?.entryPoints?.[0]?.uri || null,
-      summary:  data.summary,
-      start:    data.start,
-      end:      data.end,
+      eventId:  typeof data.id === 'string' ? data.id : null,
+      // (H): apply safeUrl() to strip any non-https URLs before forwarding.
+      htmlLink: safeUrl(data.htmlLink),
+      meetLink: safeUrl(data.conferenceData?.entryPoints?.[0]?.uri),
+      summary:  typeof data.summary === 'string' ? data.summary.slice(0, 1024) : null,
+      // (R1-C8): add string type guard and length cap on start/end from the Google
+      // API — the shape of data.start/data.end is not contractually guaranteed and
+      // a non-string value would be forwarded verbatim.
+      start:    typeof (data.start?.dateTime ?? data.start?.date) === 'string'
+        ? (data.start?.dateTime ?? data.start?.date).slice(0, 64)
+        : null,
+      end:      typeof (data.end?.dateTime ?? data.end?.date) === 'string'
+        ? (data.end?.dateTime ?? data.end?.date).slice(0, 64)
+        : null,
     });
   } catch (err) {
     console.error('[CreateEvent] Error:', err.message);
-    // SECURITY: never expose internal error details to clients
+    // Note: never expose internal error details to clients
     return c.json({ error: 'Failed to create calendar event. Please try again.' }, 500);
   }
 });

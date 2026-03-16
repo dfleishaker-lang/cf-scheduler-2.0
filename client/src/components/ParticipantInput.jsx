@@ -97,7 +97,8 @@ export default function ParticipantInput({ onSubmit, currentUserEmail, disabled 
     if (e.key === 'Enter' || e.key === ',') {
       e.preventDefault();
       const raw = query.trim().replace(/,$/, '');
-      if (raw.includes('@')) {
+      // (M12): validate email format before adding as participant
+      if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) {
         addParticipant({ email: raw.toLowerCase(), name: raw.toLowerCase() });
       } else if (selected.length > 0 && !raw) {
         handleSubmit();

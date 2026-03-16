@@ -118,7 +118,8 @@ export default function MessageActions({
       )}
 
       {/* Calendar link after event created */}
-      {message.showCalendarLink && (
+      {/* (L8): only render link if href is a safe https:// URL */}
+      {message.showCalendarLink && /^https:\/\//.test(message.showCalendarLink) && (
         <a
           href={message.showCalendarLink}
           target="_blank"

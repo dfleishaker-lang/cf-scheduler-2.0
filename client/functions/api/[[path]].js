@@ -28,7 +28,8 @@ export async function onRequest(context) {
       duplex:  isBodyless ? undefined : 'half',
     });
   } catch (err) {
-    return new Response(JSON.stringify({ error: err.message, stack: err.stack }), {
+    console.error('[Pages proxy] 502:', err.message);
+    return new Response(JSON.stringify({ error: 'Service temporarily unavailable. Please try again.' }), {
       status: 502,
       headers: { 'Content-Type': 'application/json' },
     });

@@ -1,6 +1,13 @@
 import React, { useState } from 'react';
 
+// Note: only permit https:// URLs as hrefs — rejects javascript:, data:, etc.
+function safeHref(url) {
+  return typeof url === 'string' && /^https:\/\//.test(url) ? url : null;
+}
+
 export default function EmailDraftCard({ draft, gmailUrl, bookingUrl }) {
+  const safeBookingUrl = safeHref(bookingUrl);
+  const safeGmailUrl   = safeHref(gmailUrl);
   const [copied, setCopied] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
 
@@ -12,7 +19,11 @@ export default function EmailDraftCard({ draft, gmailUrl, bookingUrl }) {
   };
 
   const handleCopyLink = () => {
-    navigator.clipboard.writeText(bookingUrl).then(() => {
+    // (L8): only copy the URL if it passed the safeHref check.
+    // Falling back to raw bookingUrl would copy an unvalidated string
+    // (potentially a javascript: or data: URI) into the user's clipboard.
+    if (!safeBookingUrl) return;
+    navigator.clipboard.writeText(safeBookingUrl).then(() => {
       setLinkCopied(true);
       setTimeout(() => setLinkCopied(false), 2000);
     });
@@ -22,7 +33,7 @@ export default function EmailDraftCard({ draft, gmailUrl, bookingUrl }) {
     <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 12, padding: '16px', marginTop: 12, fontSize: 13 }}>
 
       {/* Booking link callout */}
-      {bookingUrl && (
+      {safeBookingUrl && (
         <div style={{
           background: '#fff7ed',
           border: '1.5px solid #fed7aa',
@@ -36,7 +47,7 @@ export default function EmailDraftCard({ draft, gmailUrl, bookingUrl }) {
         }}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontSize: 12, fontWeight: 600, color: '#ea580c', marginBottom: 3 }}>Booking Link</div>
-            <div style={{ fontSize: 12, color: '#374151', wordBreak: 'break-all', lineHeight: 1.5 }}>{bookingUrl}</div>
+            <div style={{ fontSize: 12, color: '#374151', wordBreak: 'break-all', lineHeight: 1.5 }}>{safeBookingUrl}</div>
           </div>
           <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
             <button
@@ -46,7 +57,7 @@ export default function EmailDraftCard({ draft, gmailUrl, bookingUrl }) {
               {linkCopied ? 'Copied!' : 'Copy Link'}
             </button>
             <a
-              href={bookingUrl}
+              href={safeBookingUrl}
               target="_blank"
               rel="noopener noreferrer"
               style={{ padding: '5px 10px', fontSize: 12, background: '#ea580c', color: '#fff', borderRadius: 6, fontWeight: 500, textDecoration: 'none' }}
@@ -67,26 +78,28 @@ export default function EmailDraftCard({ draft, gmailUrl, bookingUrl }) {
           >
             {copied ? 'Copied!' : 'Copy'}
           </button>
-          <a
-            href={gmailUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            style={{ padding: '6px 12px', fontSize: 12, background: '#ea580c', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', fontWeight: 500, textDecoration: 'none', display: 'inline-block' }}
-          >
-            Open in Gmail
-          </a>
+          {safeGmailUrl && (
+            <a
+              href={safeGmailUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ padding: '6px 12px', fontSize: 12, background: '#ea580c', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', fontWeight: 500, textDecoration: 'none', display: 'inline-block' }}
+            >
+              Open in Gmail
+            </a>
+          )}
         </div>
       </div>
 
       <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'inherit', fontSize: 13, color: '#374151', lineHeight: 1.7, background: '#fff', border: '1px solid #e2e8f0', borderRadius: 8, padding: '12px', maxHeight: 280, overflowY: 'auto' }}>
-        {bookingUrl
-          ? draft.split(bookingUrl).map((part, i, arr) => (
+        {safeBookingUrl
+          ? draft.split(safeBookingUrl).map((part, i, arr) => (
               <React.Fragment key={i}>
                 {part}
                 {i < arr.length - 1 && (
-                  <a href={bookingUrl} target="_blank" rel="noopener noreferrer"
+                  <a href={safeBookingUrl} target="_blank" rel="noopener noreferrer"
                     style={{ color: '#ea580c', fontWeight: 600, wordBreak: 'break-all' }}>
-                    {bookingUrl}
+                    {safeBookingUrl}
                   </a>
                 )}
               </React.Fragment>
