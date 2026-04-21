@@ -82,11 +82,11 @@ export async function fetchAvailableSlots({ participants, durationStr, searchSta
   return res.json(); // { slots, durationMins, participants, timeZone }
 }
 
-export async function createCalendarEvent({ participants, start, end, title, description, timeZone }) {
+export async function createCalendarEvent({ participants, start, end, title, description, attachments, timeZone }) {
   const res = await fetchWithTimeout(`${BASE}/create-event`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ participants, start, end, title, description, timeZone }),
+    body: JSON.stringify({ participants, start, end, title, description, attachments, timeZone }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));

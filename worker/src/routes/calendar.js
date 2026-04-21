@@ -25,16 +25,61 @@ function safeUrl(url) {
 // (R1-C11): return null for unrecognized/unparseable input instead of silently
 // falling back to 60 — callers must explicitly reject null with a 400 so clients
 // get actionable feedback rather than a silent mis-booking at 60 minutes.
+const WORD_TO_NUM = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8,
+  nine: 9, ten: 10, fifteen: 15, twenty: 20, thirty: 30, forty: 40,
+  fifty: 50, sixty: 60, ninety: 90,
+  'twenty-five': 25, 'forty-five': 45,
+};
+
+function wordToNumber(word) {
+  if (!word) return null;
+  const n = parseInt(word, 10);
+  if (!isNaN(n)) return n;
+  return WORD_TO_NUM[word.toLowerCase()] ?? null;
+}
+
 function parseDuration(raw) {
   if (!raw) return null;
   const str = String(raw).toLowerCase().trim();
+
+  // Common phrases
+  if (/^half\s*(an?\s*)?hour$/.test(str)) return 30;
+  if (/^an?\s*hour(\s*and\s*a\s*half)?$/.test(str)) return str.includes('half') ? 90 : 60;
+  if (/^(a\s*)?quarter\s*(of\s*an?\s*)?hour$/.test(str)) return 15;
+
+  // Numeric formats: "1h", "30m", "1h 30m", "90"
   const hoursMatch = str.match(/(\d+)\s*h/);
   const minsMatch  = str.match(/(\d+)\s*m/);
   const plainMatch = str.match(/^(\d+)$/);
+  if (hoursMatch || minsMatch || plainMatch) {
+    let total = 0;
+    if (hoursMatch) total += parseInt(hoursMatch[1]) * 60;
+    if (minsMatch)  total += parseInt(minsMatch[1]);
+    if (plainMatch) total  = parseInt(plainMatch[1]);
+    return total > 0 ? total : null;
+  }
+
+  // Word-based: "thirty minutes", "two hours", "one hour thirty minutes"
+  const hrWordMatch = str.match(/([\w-]+)\s*hours?/);
+  const minWordMatch = str.match(/([\w-]+)\s*min(?:ute)?s?/);
+  // Bare word with no unit — treat as minutes (e.g. "thirty")
+  const bareWordMatch = str.match(/^([\w-]+)$/);
+
   let total = 0;
-  if (hoursMatch) total += parseInt(hoursMatch[1]) * 60;
-  if (minsMatch)  total += parseInt(minsMatch[1]);
-  if (plainMatch) total  = parseInt(plainMatch[1]);
+  if (hrWordMatch) {
+    const n = wordToNumber(hrWordMatch[1]);
+    if (n) total += n * 60;
+  }
+  if (minWordMatch) {
+    const n = wordToNumber(minWordMatch[1]);
+    if (n) total += n;
+  }
+  if (!hrWordMatch && !minWordMatch && bareWordMatch) {
+    const n = wordToNumber(bareWordMatch[1]);
+    if (n) total = n;
+  }
+
   return total > 0 ? total : null;
 }
 
@@ -247,6 +292,10 @@ calendar.post('/available-slots', async (c) => {
   const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   // participants may be string[] or { email }[] — normalise to a flat email array
   const participantEmails = participants.map((p) => (typeof p === 'string' ? p : p?.email));
+  // Split required vs optional — only required participants block slot availability
+  const requiredEmails = participants
+    .filter((p) => typeof p === 'string' || !p?.optional)
+    .map((p) => (typeof p === 'string' ? p : p?.email));
   const invalidEmail = participantEmails.find((e) => !e || e.length > 254 || !EMAIL_RE.test(e));
   if (invalidEmail !== undefined) {
     // (F6): sanitize before reflecting — truncate and strip control chars.
@@ -274,7 +323,7 @@ calendar.post('/available-slots', async (c) => {
   const MIN_DURATION_MINS = 5;
   const parsedDur = parseDuration(durationStr);
   if (parsedDur === null) {
-    return c.json({ error: 'Could not parse durationStr. Use formats like "1h", "30m", "90m", or "60".' }, 400);
+    return c.json({ error: 'Could not parse durationStr. Use formats like "1h", "30m", "90m", "60", "thirty minutes", or "half an hour".' }, 400);
   }
   const durMin = Math.min(parsedDur, MAX_DURATION_MINS);
   if (durMin < MIN_DURATION_MINS) {
@@ -339,7 +388,7 @@ calendar.post('/available-slots', async (c) => {
         // include all calendars (primary + OOO + other subscribed calendars)
         // for each participant, so Out of Office blocks are included.
         calendarExpansionMax: 50,
-        items: participantEmails.map((email) => ({ id: email })),
+        items: requiredEmails.map((email) => ({ id: email })),
       }),
     });
 
@@ -358,13 +407,13 @@ calendar.post('/available-slots', async (c) => {
     // Collect busy intervals from all calendars returned for each participant.
     // Google may return results keyed by email (primary) or by expanded calendar IDs.
     const allBusy = [];
-    for (const email of participantEmails) {
+    for (const email of requiredEmails) {
       // Primary calendar busy intervals
       allBusy.push(...(calendarData[email]?.busy || []));
     }
     // Also collect from any additional expanded calendars (OOO, etc.)
     for (const [calId, calInfo] of Object.entries(calendarData)) {
-      if (!participantEmails.includes(calId)) {
+      if (!requiredEmails.includes(calId)) {
         // This is an expanded sub-calendar — include its busy intervals too
         allBusy.push(...(calInfo?.busy || []));
       }
@@ -377,7 +426,7 @@ calendar.post('/available-slots', async (c) => {
     // Additionally fetch OOO events explicitly from each participant's primary
     // calendar using the Events API with eventTypes=outOfOffice.
     // This catches Google Workspace OOO blocks that freebusy may miss.
-    const oooFetches = participantEmails.map((email) =>
+    const oooFetches = requiredEmails.map((email) =>
       fetch(
         `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(email)}/events?` +
         new URLSearchParams({
@@ -427,7 +476,7 @@ calendar.post('/available-slots', async (c) => {
 
     // Fetch each participant's calendar timezone so we can enforce 9–5 in their local time.
     // Falls back to the organizer's timezone if the calendar settings are inaccessible.
-    const tzFetches = participantEmails.map((email) =>
+    const tzFetches = requiredEmails.map((email) =>
       fetch(
         `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(email)}`,
         { headers }
@@ -498,6 +547,7 @@ calendar.post('/create-event', async (c) => {
     end,
     title:       rawTitle       = 'Meeting',
     description: rawDescription = '',
+    attachments: rawAttachments = [],
     timeZone    = 'America/Los_Angeles',
   } = body;
 
@@ -552,6 +602,25 @@ calendar.post('/create-event', async (c) => {
   const title       = String(rawTitle || 'Meeting').slice(0, 1024).replace(/[\r\n\0]/g, ' ').trim() || 'Meeting';
   const description = String(rawDescription || '').slice(0, 8192).replace(/\0/g, '');
 
+  // Validate attachments — only allow Google Drive/Docs/Sheets/Slides URLs, max 10
+  // Embedded as links in the description (no Drive OAuth scope required).
+  const DRIVE_RE = /^https:\/\/(docs|drive|sheets|slides)\.google\.com\//;
+  const validAttachments = [];
+  if (Array.isArray(rawAttachments)) {
+    for (const url of rawAttachments.slice(0, 10)) {
+      if (typeof url === 'string' && DRIVE_RE.test(url) && url.length <= 2048) {
+        validAttachments.push(url);
+      }
+    }
+  }
+
+  // Append attachment links to the description as HTML (Calendar API supports HTML in description)
+  const fullDescription = validAttachments.length > 0
+    ? (description ? description + '<br><br>' : '') +
+      '📎 <b>Attachments:</b><br>' +
+      validAttachments.map((url) => `• <a href="${url}">${url}</a>`).join('<br>')
+    : description;
+
   // participants may be string[] or { email, optional }[]
   const attendees = participants.map((p) =>
     typeof p === 'string'
@@ -561,7 +630,7 @@ calendar.post('/create-event', async (c) => {
 
   const event = {
     summary: title,
-    description,
+    description: fullDescription,
     start: { dateTime: start, timeZone },
     end:   { dateTime: end,   timeZone },
     attendees,

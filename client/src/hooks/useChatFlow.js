@@ -36,17 +36,61 @@ function parseAnchoredDate(raw) {
   if (!raw) return null;
   const str = raw.trim();
 
-  // If input already contains a 4-digit year, honour it directly
   const hasYear = /\b(20\d{2})\b/.test(str);
   if (hasYear) {
     const d = new Date(str);
     return isNaN(d) ? null : d;
   }
 
-  // No year — append current year and parse
   const withYear = `${str} ${CURRENT_YEAR}`;
   const d = new Date(withYear);
   return isNaN(d) ? null : d;
+}
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function parseRelativeRange(input) {
+  const normalized = input.trim().toLowerCase();
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  let start, end;
+
+  if (normalized === 'today') {
+    start = today;
+    end = new Date(today);
+  } else if (normalized === 'tomorrow') {
+    start = new Date(today.getTime() + MS_PER_DAY);
+    end = new Date(start);
+  } else if (normalized === 'this week') {
+    const dow = today.getDay();
+    const daysToFri = dow <= 5 ? 5 - dow : 12 - dow;
+    start = today;
+    end = new Date(today.getTime() + daysToFri * MS_PER_DAY);
+  } else if (normalized === 'next week') {
+    const dow = today.getDay();
+    const daysToMonday = dow === 0 ? 1 : 8 - dow;
+    start = new Date(today.getTime() + daysToMonday * MS_PER_DAY);
+    end = new Date(start.getTime() + 4 * MS_PER_DAY);
+  } else if (normalized === 'next month') {
+    start = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+    end = new Date(now.getFullYear(), now.getMonth() + 2, 0);
+  } else if (/^next (\d+|two|three|four|five|six|seven|eight) weeks?$/.test(normalized)) {
+    const WEEK_WORDS = { two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8 };
+    const match = normalized.match(/^next (\d+|\w+) weeks?$/);
+    const n = parseInt(match[1], 10) || WEEK_WORDS[match[1]] || 2;
+    start = today;
+    end = new Date(today.getTime() + (n * 7 - 1) * MS_PER_DAY);
+  } else if (/^next (\d+|two|three|four|five|six|seven|eight|nine|ten) days?$/.test(normalized)) {
+    const DAY_WORDS = { two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
+    const match = normalized.match(/^next (\d+|\w+) days?$/);
+    const n = parseInt(match[1], 10) || DAY_WORDS[match[1]] || 1;
+    start = today;
+    end = new Date(today.getTime() + (n - 1) * MS_PER_DAY);
+  } else {
+    return null;
+  }
+
+  return { start, end, _v: 'rel2' };
 }
 
 /**
@@ -74,6 +118,9 @@ const STEPS = {
   SLOTS_SHOWN: 'SLOTS_SHOWN',
   EXTERNAL: 'EXTERNAL',
   CONFIRM_WHICH: 'CONFIRM_WHICH',
+  MEETING_SUBJECT: 'MEETING_SUBJECT',
+  MEETING_DESCRIPTION: 'MEETING_DESCRIPTION',
+  MEETING_ATTACHMENTS: 'MEETING_ATTACHMENTS',
   DRAFT_EMAIL: 'DRAFT_EMAIL',
   DONE: 'DONE',
   ERROR: 'ERROR',
@@ -95,6 +142,10 @@ const initialState = {
     hasExternalParticipants: null,
     nextWindowStart: null, // ISO string: start of the next 2-week skip window after a failed search
     nextWindowEnd: null,   // ISO string: end of the next 2-week skip window
+    meetingTitle: 'Meeting',
+    meetingDescription: '',
+    meetingAttachments: [], // Google Drive URLs
+    selectedSlotIndex: null,
   },
   slots: [],
   durationMins: 60,
@@ -131,13 +182,12 @@ function reducer(state, action) {
       };
 
     case 'UPDATE_LAST_EXTERNAL_MSG': {
-      // Find the most recent message with showExternalButtons and replace it
-      // with showSlotActions (and the correct isExternal flag)
+      // Remove external buttons from the slots message
       let updated = false;
       const newMessages = [...state.messages].reverse().map((m) => {
         if (!updated && m.showExternalButtons) {
           updated = true;
-          return { ...m, showExternalButtons: false, showSlotActions: true, isExternal: action.payload.isExternal };
+          return { ...m, showExternalButtons: false };
         }
         return m;
       }).reverse();
@@ -194,13 +244,15 @@ export function useChatFlow() {
       // rawInput may be a string or a structured { email, name, optional }[] array
       const isStructured = Array.isArray(rawInput);
       const input = isStructured ? '' : rawInput.trim();
-      // Empty Enter on optional steps: TIME_RANGE skips, DURATION uses default
+      // Empty Enter on optional steps: TIME_RANGE skips, DURATION uses default,
+      // MEETING_SUBJECT/MEETING_DESCRIPTION/MEETING_ATTACHMENTS use defaults
+      const ALLOW_EMPTY_STEPS = [STEPS.DURATION, STEPS.MEETING_SUBJECT, STEPS.MEETING_DESCRIPTION, STEPS.MEETING_ATTACHMENTS];
       if (!isStructured && !input) {
         if (state.step === STEPS.TIME_RANGE) {
           skipTimeRange();
+          return;
         }
-        // DURATION falls through to the case below which defaults to '1h'
-        if (state.step !== STEPS.DURATION) return;
+        if (!ALLOW_EMPTY_STEPS.includes(state.step)) return;
       }
 
       // Build a readable user message
@@ -275,29 +327,32 @@ export function useChatFlow() {
         // ── Step 3: Time range (optional) ───────────────────────────────────
         case STEPS.TIME_RANGE: {
           if (!input || input.toLowerCase() === 'skip') {
-            // User skipped — use next 2 weeks
             dispatch({ type: 'SET_FORM', payload: { searchStart: null, searchEnd: null } });
             await fetchAndShowSlots({ searchStart: null, searchEnd: null });
             break;
           }
 
-          // Parse "start – end", "start - end", "start to end", "start through end"
-          // Handles plain hyphen (-), en-dash (–), em-dash (—)
-          // Use a lookahead/lookbehind on hyphen to avoid splitting "Feb-18" style dates
-          const parts = input.split(/\s*[–—]\s*|\s+-\s+|\s+to\s+|\s+through\s+/i).map((p) => p.trim());
           let s = null;
           let e = null;
+          let isSingleDay = false;
 
-          if (parts.length >= 2) {
-            s = parseAnchoredDate(parts[0]);
-            e = parseAnchoredDate(parts[1]);
-          } else if (parts.length === 1) {
-            // Single date — search that day only (start of day → end of day)
-            s = parseAnchoredDate(parts[0]);
-            if (s) {
-              e = new Date(s);
-              // s will be set to start of day below; e is already the same day
+          const relative = parseRelativeRange(input);
+          if (relative) {
+            s = relative.start;
+            e = relative.end;
+            isSingleDay = s.getTime() === e.getTime();
+          } else {
+            const parts = input.split(/\s*[–—]\s*|\s+-\s+|\s+to\s+|\s+through\s+/i).map((p) => p.trim());
+            if (parts.length >= 2) {
+              s = parseAnchoredDate(parts[0]);
+              e = parseAnchoredDate(parts[1]);
+            } else if (parts.length === 1) {
+              s = parseAnchoredDate(parts[0]);
+              if (s) {
+                e = new Date(s);
+              }
             }
+            isSingleDay = parts.length === 1;
           }
 
           if (!s || !e) {
@@ -315,11 +370,11 @@ export function useChatFlow() {
           e.setHours(23, 59, 59, 999);
 
           // If start is in the past, confirm with the user
-          const now = new Date();
-          const startInPast = s < now;
+          const todayMidnight = new Date();
+          todayMidnight.setHours(0, 0, 0, 0);
+          const startInPast = s < todayMidnight;
           const startLabel = formatDateForConfirm(s);
           const endLabel   = formatDateForConfirm(e);
-          const isSingleDay = parts.length === 1;
           const rangeLabel = isSingleDay
             ? `**${startLabel}**`
             : `**${startLabel}** to **${endLabel}**`;
@@ -385,7 +440,101 @@ export function useChatFlow() {
             );
             return;
           }
-          await confirmSlot(num - 1);
+          dispatch({ type: 'SET_FORM', payload: { selectedSlotIndex: num - 1 } });
+          promptMeetingSubject();
+          break;
+        }
+
+        // ── Step 6: Meeting subject (optional) ──────────────────────────────
+        case STEPS.MEETING_SUBJECT: {
+          const title = input || 'Meeting';
+          dispatch({ type: 'SET_FORM', payload: { meetingTitle: title } });
+          dispatch({ type: 'SET_STEP', payload: STEPS.MEETING_DESCRIPTION });
+          addMessage(
+            botMsg(
+              `Subject set to "${title}".\n\nWould you like to add a description or agenda for this meeting? Type it below or press Enter to skip.`,
+              { inputHint: 'Press Enter to skip', optional: true }
+            )
+          );
+          break;
+        }
+
+        // ── Step 7: Meeting description (optional) ──────────────────────────
+        case STEPS.MEETING_DESCRIPTION: {
+          const desc = input || '';
+          dispatch({ type: 'SET_FORM', payload: { meetingDescription: desc } });
+          dispatch({ type: 'SET_STEP', payload: STEPS.MEETING_ATTACHMENTS });
+          addMessage(
+            botMsg(
+              desc
+                ? `Description added.\n\nWould you like to attach any Google Drive files? Paste the link(s) below (one per line), or press Enter to skip.`
+                : `No description added.\n\nWould you like to attach any Google Drive files? Paste the link(s) below (one per line), or press Enter to skip.`,
+              { inputHint: 'Paste Google Drive link(s) or press Enter to skip', optional: true }
+            )
+          );
+          break;
+        }
+
+        // ── Step 8: Attachments — Google Drive links (optional) ─────────────
+        case STEPS.MEETING_ATTACHMENTS: {
+          let attachments = [];
+          if (input) {
+            const DRIVE_URL_RE = /^https:\/\/(docs|drive|sheets|slides)\.google\.com\//;
+            attachments = input.split(/[\n,]+/).map((s) => s.trim()).filter((s) => DRIVE_URL_RE.test(s));
+            const rejected = input.split(/[\n,]+/).map((s) => s.trim()).filter((s) => s && !DRIVE_URL_RE.test(s));
+            if (rejected.length > 0 && attachments.length === 0) {
+              addMessage(
+                botMsg(
+                  'Those don\'t look like Google Drive links. Please paste links starting with https://docs.google.com/ or https://drive.google.com/, or press Enter to skip.',
+                  { inputHint: 'Paste Google Drive link(s) or press Enter to skip', optional: true }
+                )
+              );
+              break;
+            }
+          }
+          dispatch({ type: 'SET_FORM', payload: { meetingAttachments: attachments } });
+          addMessage(
+            botMsg(attachments.length > 0
+              ? `${attachments.length} attachment(s) added. Creating the calendar invite...`
+              : 'No attachments. Creating the calendar invite...'
+            )
+          );
+
+          // Call createCalendarEvent directly with all collected values to avoid
+          // stale closure issues with confirmSlot and async state updates.
+          const slotIdx = state.form.selectedSlotIndex;
+          const slot = state.slots[slotIdx];
+          dispatch({ type: 'SET_LOADING', payload: true });
+          try {
+            const result = await createCalendarEvent({
+              participants: state.form.participants,
+              start: slot.start,
+              end: slot.end,
+              title: state.form.meetingTitle || 'Meeting',
+              description: state.form.meetingDescription || '',
+              attachments,
+              timeZone: state.timeZone,
+            });
+            dispatch({ type: 'SET_LOADING', payload: false });
+            dispatch({ type: 'SET_STEP', payload: STEPS.DONE });
+            const attendeeList = state.form.participants
+              .map(({ email, optional }) => optional ? `${email} (optional)` : email)
+              .join(', ');
+            const safeMeetLink = typeof result.meetLink === 'string' && /^https:\/\//.test(result.meetLink)
+              ? result.meetLink : null;
+            const safeHtmlLink = typeof result.htmlLink === 'string' && /^https:\/\//.test(result.htmlLink)
+              ? result.htmlLink : null;
+            addMessage(
+              botMsg(
+                `Calendar invite created successfully!\n\n**Time:** ${slot.label}\n**Attendees:** ${attendeeList}${attachments.length > 0 ? `\n**Attachments:** ${attachments.length} file(s)` : ''}\n\nAll participants will receive an email invite.${safeMeetLink ? `\n\n**Google Meet link:** ${safeMeetLink}` : ''}`,
+                { showCalendarLink: safeHtmlLink, showRestart: true }
+              )
+            );
+          } catch (err) {
+            console.error('[MEETING_ATTACHMENTS] create event error:', err);
+            dispatch({ type: 'SET_LOADING', payload: false });
+            addMessage(botMsg('Failed to create the calendar event. Please try again or contact IT support.'));
+          }
           break;
         }
 
@@ -462,9 +611,8 @@ export function useChatFlow() {
         const { participants, durationStr, searchStart: formStart, searchEnd: formEnd } = state.form;
         const resolvedStart = overrideStart !== undefined ? overrideStart : formStart;
         const resolvedEnd   = overrideEnd   !== undefined ? overrideEnd   : formEnd;
-        const participantEmails = participants.map((p) => p.email);
         const result = await fetchAvailableSlots({
-          participants: participantEmails,
+          participants: participants.map((p) => ({ email: p.email, optional: !!p.optional })),
           durationStr,
           searchStart: resolvedStart || undefined,
           searchEnd:   resolvedEnd   || undefined,
@@ -545,29 +693,38 @@ export function useChatFlow() {
       addMessage(userMsg(isExternal ? 'Yes — External Participants' : 'Internal Only'));
       dispatch({ type: 'SET_STEP', payload: STEPS.SLOTS_SHOWN });
 
-      // Find the slots message (the one with showExternalButtons) and swap its
-      // buttons to the appropriate slot-action buttons
+      // Remove external buttons from the slots message (don't add slot actions there)
       dispatch({
         type: 'UPDATE_LAST_EXTERNAL_MSG',
-        payload: { isExternal },
+        payload: { isExternal: false, hideActions: true },
       });
+      // Add a new bot message with the appropriate action buttons
+      addMessage(
+        botMsg(
+          isExternal
+            ? 'Got it — external participants. You can confirm a time slot to book internally, or draft an email with a booking link for the external participants.'
+            : 'Got it — internal only. Ready to book?',
+          { showSlotActions: true, isExternal }
+        )
+      );
     },
     [] // eslint-disable-line
   );
 
   // ── Confirm a specific slot ──────────────────────────────────────────────────
   const confirmSlot = useCallback(
-    async (slotIndex) => {
+    async (slotIndex, overrides = {}) => {
       const slot = state.slots[slotIndex];
       dispatch({ type: 'SET_LOADING', payload: true });
-      addMessage(botMsg(`Creating calendar invite for slot ${slotIndex + 1}...`));
 
       try {
         const result = await createCalendarEvent({
           participants: state.form.participants, // { email, optional }[]
           start: slot.start,
           end: slot.end,
-          title: 'Meeting',
+          title: overrides.meetingTitle ?? state.form.meetingTitle ?? 'Meeting',
+          description: overrides.meetingDescription ?? state.form.meetingDescription ?? '',
+          attachments: overrides.meetingAttachments ?? state.form.meetingAttachments ?? [],
           timeZone: state.timeZone,
         });
 
@@ -605,11 +762,23 @@ export function useChatFlow() {
     [state.slots, state.form, state.timeZone] // eslint-disable-line
   );
 
+  // ── Prompt for meeting subject (entry point for the details flow) ────────────
+  const promptMeetingSubject = useCallback(() => {
+    dispatch({ type: 'SET_STEP', payload: STEPS.MEETING_SUBJECT });
+    addMessage(
+      botMsg(
+        'What is this meeting about? Enter a subject line, or press Enter to use "Meeting".',
+        { inputHint: 'Press Enter to use "Meeting"', optional: true }
+      )
+    );
+  }, []); // eslint-disable-line
+
   // ── Button: Confirm Time Slot ────────────────────────────────────────────────
   const handleConfirmTimeSlot = useCallback(() => {
-    // Only one slot — book it immediately without asking
+    // Only one slot — go straight to subject prompt
     if (state.slots.length === 1) {
-      confirmSlot(0);
+      dispatch({ type: 'SET_FORM', payload: { selectedSlotIndex: 0 } });
+      promptMeetingSubject();
       return;
     }
     dispatch({ type: 'SET_STEP', payload: STEPS.CONFIRM_WHICH });
@@ -619,7 +788,7 @@ export function useChatFlow() {
         { inputHint: 'Enter slot number' }
       )
     );
-  }, [state.slots.length, confirmSlot]); // eslint-disable-line
+  }, [state.slots.length, promptMeetingSubject]); // eslint-disable-line
 
   // ── Button: Draft External Email ─────────────────────────────────────────────
   const handleDraftEmail = useCallback(async () => {

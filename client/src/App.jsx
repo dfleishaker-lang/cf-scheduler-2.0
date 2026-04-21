@@ -196,7 +196,10 @@ function ChatApp() {
     state.step === STEPS.DURATION ||
     state.step === STEPS.TIME_RANGE ||
     state.step === STEPS.CONFIRM_YEAR ||
-    state.step === STEPS.CONFIRM_WHICH;
+    state.step === STEPS.CONFIRM_WHICH ||
+    state.step === STEPS.MEETING_SUBJECT ||
+    state.step === STEPS.MEETING_DESCRIPTION ||
+    state.step === STEPS.MEETING_ATTACHMENTS;
   // Only show the ChatInput skip link on the initial date range prompt, not
   // after a failed search (which shows its own Skip button via MessageActions)
   const showSkip = state.step === STEPS.TIME_RANGE && !state.form.nextWindowStart;
@@ -409,10 +412,11 @@ const STEP_LABELS = [
   { key: 'TIME_RANGE',   label: 'Date Range' },
   { key: 'SLOTS_SHOWN',  label: 'Time Slots' },
   ...(ENABLE_EXTERNAL_PARTICIPANTS ? [{ key: 'EXTERNAL', label: 'Meeting Type' }] : []),
+  { key: 'MEETING_SUBJECT', label: 'Details' },
   { key: 'DONE',         label: 'Confirmed' },
 ];
 
-const STEP_ORDER = ['PARTICIPANTS', 'DURATION', 'TIME_RANGE', 'CONFIRM_YEAR', 'LOADING', 'SLOTS_SHOWN', 'EXTERNAL', 'CONFIRM_WHICH', 'DRAFT_EMAIL', 'DONE'];
+const STEP_ORDER = ['PARTICIPANTS', 'DURATION', 'TIME_RANGE', 'CONFIRM_YEAR', 'LOADING', 'SLOTS_SHOWN', 'EXTERNAL', 'CONFIRM_WHICH', 'MEETING_SUBJECT', 'MEETING_DESCRIPTION', 'MEETING_ATTACHMENTS', 'DRAFT_EMAIL', 'DONE'];
 
 function StepProgress({ step, STEPS }) {
   const currentIndex = STEP_ORDER.indexOf(step);
