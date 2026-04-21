@@ -229,18 +229,24 @@ export function useChatFlow() {
   useEffect(() => {
     if (initDone.current) return; // prevent React StrictMode double-fire
     initDone.current = true;
-    fetchCurrentUser().then((user) => {
-      if (user?.email) {
-        dispatch({ type: 'SET_CURRENT_USER', payload: user });
-      }
-      dispatch({ type: 'SET_STEP', payload: STEPS.PARTICIPANTS });
-      addMessage(
-        botMsg(
-          "Who should be invited? Please enter the participant email addresses, separated by commas.",
-          { inputHint: 'e.g. alice@company.com, bob@company.com' }
-        )
-      );
-    });
+    fetchCurrentUser()
+      .then((user) => {
+        if (user?.email) {
+          dispatch({ type: 'SET_CURRENT_USER', payload: user });
+        }
+      })
+      .catch((err) => {
+        console.error('[init] Failed to fetch current user:', err);
+      })
+      .finally(() => {
+        dispatch({ type: 'SET_STEP', payload: STEPS.PARTICIPANTS });
+        addMessage(
+          botMsg(
+            "Who should be invited? Please enter the participant email addresses, separated by commas.",
+            { inputHint: 'e.g. alice@company.com, bob@company.com' }
+          )
+        );
+      });
   }, []); // eslint-disable-line
 
   // ── Submit a user text input ────────────────────────────────────────────────
@@ -423,8 +429,8 @@ export function useChatFlow() {
             dispatch({ type: 'SET_STEP', payload: STEPS.TIME_RANGE });
             addMessage(
               botMsg(
-                `No problem — please re-enter the date range with the year included (e.g. "Mar 5 ${CURRENT_YEAR + 1} – Mar 10 ${CURRENT_YEAR + 1}").`,
-                { inputHint: `e.g. Mar 5 ${CURRENT_YEAR + 1} – Mar 10 ${CURRENT_YEAR + 1}`, optional: true }
+                `No problem — please re-enter the date range with the year included (e.g. "Mar 5 ${new Date().getFullYear() + 1} – Mar 10 ${new Date().getFullYear() + 1}").`,
+                { inputHint: `e.g. Mar 5 ${new Date().getFullYear() + 1} – Mar 10 ${new Date().getFullYear() + 1}`, optional: true }
               )
             );
           }
@@ -696,7 +702,10 @@ export function useChatFlow() {
         // For other errors, show a generic message to avoid leaking internals.
         if (err.status === 400 && err.serverMessage) {
           dispatch({ type: 'SET_STEP', payload: STEPS.TIME_RANGE });
-          addMessage(botMsg(`${err.serverMessage} Please adjust your input and try again.`));
+          const safeMsg = typeof err.serverMessage === 'string'
+            ? err.serverMessage.slice(0, 200)
+            : 'Invalid input.';
+          addMessage(botMsg(`${safeMsg} Please adjust your input and try again.`));
         } else {
           dispatch({ type: 'SET_STEP', payload: STEPS.ERROR });
           addMessage(
@@ -911,8 +920,8 @@ export function useChatFlow() {
         dispatch({ type: 'SET_STEP', payload: STEPS.TIME_RANGE });
         addMessage(
           botMsg(
-            `Please re-enter the date range with the year included (e.g. "Mar 5 ${CURRENT_YEAR + 1} – Mar 10 ${CURRENT_YEAR + 1}").`,
-            { inputHint: `e.g. Mar 5 ${CURRENT_YEAR + 1} – Mar 10 ${CURRENT_YEAR + 1}`, optional: true }
+            `Please re-enter the date range with the year included (e.g. "Mar 5 ${new Date().getFullYear() + 1} – Mar 10 ${new Date().getFullYear() + 1}").`,
+            { inputHint: `e.g. Mar 5 ${new Date().getFullYear() + 1} – Mar 10 ${new Date().getFullYear() + 1}`, optional: true }
           )
         );
       }
