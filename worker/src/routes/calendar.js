@@ -5,9 +5,31 @@ const calendar = new Hono();
 
 // ─── Helpers (identical logic to Express version) ────────────────────────────
 
-const WORK_START_HOUR = 9;
-const WORK_END_HOUR   = 17;
-const MAX_SLOTS       = 10;
+const WORK_START_HOUR   = 9;
+const WORK_END_HOUR     = 17;
+const MAX_SLOTS         = 10;
+const MAX_PARTICIPANTS  = 20;
+const EMAIL_RE          = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// (R2-1): HTML-entity-encode strings before embedding in Calendar description HTML.
+// Prevents stored XSS via user-supplied description or attachment URLs.
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// (R2-2): validate Google Drive URLs with full URL parsing, not just regex prefix.
+// Rejects URLs with HTML metacharacters in any component.
+function isValidDriveUrl(raw) {
+  if (typeof raw !== 'string' || raw.length > 2048) return false;
+  if (/[<>"']/.test(raw)) return false;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:') return false;
+    if (!/^(docs|drive|sheets|slides)\.google\.com$/.test(u.hostname)) return false;
+    return true;
+  } catch { return false; }
+}
 
 // (H): only forward https:// URLs from Google API responses.
 // htmlLink and meetLink come from Google but are not validated before being
@@ -74,6 +96,16 @@ function parseDuration(raw) {
   if (minWordMatch) {
     const n = wordToNumber(minWordMatch[1]);
     if (n) total += n;
+  }
+  // (R2-M4): handle "two hours thirty" — trailing bare word after "hours" without
+  // a "minutes" suffix. Check for a recognizable number word after the hours match.
+  if (hrWordMatch && !minWordMatch) {
+    const afterHours = str.slice(hrWordMatch.index + hrWordMatch[0].length).trim();
+    const trailingWord = afterHours.match(/^([\w-]+)$/);
+    if (trailingWord) {
+      const n = wordToNumber(trailingWord[1]);
+      if (n) total += n;
+    }
   }
   if (!hrWordMatch && !minWordMatch && bareWordMatch) {
     const n = wordToNumber(bareWordMatch[1]);
@@ -255,8 +287,13 @@ function formatSlot(slot, timeZone = 'America/Los_Angeles') {
 calendar.post('/available-slots', async (c) => {
   // (Q5): rate limit per authenticated user IP. available-slots triggers
   // up to 60 outbound Google API calls per request; a tight loop exhausts quota.
-  // Note: fall back to x-cf-connecting-ip injected by the trusted Pages proxy.
-  const ip = c.req.raw.cf?.connectingIp || c.req.header('x-cf-connecting-ip');
+  // (R2-4): prefer cf.connectingIp which is set by Cloudflare infrastructure and
+  // cannot be spoofed. Only fall back to x-cf-connecting-ip in development where
+  // cf object may not be populated. Direct worker access must be blocked at the
+  // network level (e.g. via CF Access or route configuration).
+  const ip = c.env.ENVIRONMENT === 'development'
+    ? (c.req.raw.cf?.connectingIp || c.req.header('x-cf-connecting-ip'))
+    : c.req.raw.cf?.connectingIp;
   if (!ip) return c.json({ error: 'Service unavailable' }, 503);
   const { success: rlOk } = await c.env.RL_CALENDAR_SLOTS.limit({ key: ip });
   if (!rlOk) return c.json({ error: 'Too many requests. Please wait a moment and try again.' }, 429);
@@ -283,16 +320,17 @@ calendar.post('/available-slots', async (c) => {
 
   // (H4): cap participant count to prevent Google API fan-out DoS.
   // Each participant adds up to 3 outbound Google API calls (FreeBusy, OOO, TZ).
-  const MAX_PARTICIPANTS = 20;
   if (participants.length > MAX_PARTICIPANTS) {
     return c.json({ error: `Maximum ${MAX_PARTICIPANTS} participants allowed` }, 400);
   }
 
   // (M4): validate all participant emails at this endpoint (mirrors booking.js).
-  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   // participants may be string[] or { email }[] — normalise to a flat email array
   const participantEmails = participants.map((p) => (typeof p === 'string' ? p : p?.email));
-  // Split required vs optional — only required participants block slot availability
+  // Split required vs optional — only required participants block slot availability.
+  // Note: optional participants are excluded from FreeBusy, OOO, AND timezone
+  // checks. This means slots may fall outside optional participants' working
+  // hours. This is intentional — "optional" means their schedule is not a blocker.
   const requiredEmails = participants
     .filter((p) => typeof p === 'string' || !p?.optional)
     .map((p) => (typeof p === 'string' ? p : p?.email));
@@ -308,8 +346,8 @@ calendar.post('/available-slots', async (c) => {
   // number like 99999 becomes "99999" and parses to 99999 min — clamped by
   // MAX_DURATION_MINS below, but an object with a custom toString() could
   // produce unexpected output. Explicit type check is cleaner and future-safe.
-  if (durationStr !== undefined && typeof durationStr !== 'string') {
-    return c.json({ error: 'durationStr must be a string' }, 400);
+  if (durationStr !== undefined && (typeof durationStr !== 'string' || durationStr.length > 100)) {
+    return c.json({ error: 'durationStr must be a string of at most 100 characters' }, 400);
   }
 
   // C1: parse durationStr into minutes here so durMin is available throughout
@@ -528,8 +566,10 @@ calendar.post('/available-slots', async (c) => {
 /** POST /api/calendar/create-event */
 calendar.post('/create-event', async (c) => {
   // (Q5): rate limit per IP to prevent Google Calendar write abuse.
-  // Note: fall back to x-cf-connecting-ip injected by the trusted Pages proxy.
-  const ip = c.req.raw.cf?.connectingIp || c.req.header('x-cf-connecting-ip');
+  // (R2-4): same IP hardening as available-slots — see comment above.
+  const ip = c.env.ENVIRONMENT === 'development'
+    ? (c.req.raw.cf?.connectingIp || c.req.header('x-cf-connecting-ip'))
+    : c.req.raw.cf?.connectingIp;
   if (!ip) return c.json({ error: 'Service unavailable' }, 503);
   const { success: rlOk } = await c.env.RL_CALENDAR_CREATE.limit({ key: ip });
   if (!rlOk) return c.json({ error: 'Too many requests. Please wait a moment and try again.' }, 429);
@@ -571,7 +611,6 @@ calendar.post('/create-event', async (c) => {
   }
 
   // Cap participant count (mirrors available-slots)
-  const MAX_PARTICIPANTS = 20;
   if (!Array.isArray(participants) || participants.length === 0) {
     return c.json({ error: 'participants must be a non-empty array' }, 400);
   }
@@ -580,7 +619,6 @@ calendar.post('/create-event', async (c) => {
   }
 
   // Validate all participant emails
-  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   const participantEmails = participants.map((p) => (typeof p === 'string' ? p : p?.email));
   const invalidEmail = participantEmails.find((e) => !e || e.length > 254 || !EMAIL_RE.test(e));
   if (invalidEmail !== undefined) {
@@ -600,25 +638,31 @@ calendar.post('/create-event', async (c) => {
   // potential stored-XSS in Google Calendar's HTML rendering of description.
   // Strip control characters from summary; strip NUL from description.
   const title       = String(rawTitle || 'Meeting').slice(0, 1024).replace(/[\r\n\0]/g, ' ').trim() || 'Meeting';
-  const description = String(rawDescription || '').slice(0, 8192).replace(/\0/g, '');
+  const rawDesc     = String(rawDescription || '').slice(0, 8192).replace(/\0/g, '');
+  // (R2-1): HTML-encode user description to prevent stored XSS via Calendar description.
+  const description = escapeHtml(rawDesc);
 
   // Validate attachments — only allow Google Drive/Docs/Sheets/Slides URLs, max 10
+  // (R2-2): use full URL parsing via isValidDriveUrl() instead of regex prefix check.
   // Embedded as links in the description (no Drive OAuth scope required).
-  const DRIVE_RE = /^https:\/\/(docs|drive|sheets|slides)\.google\.com\//;
   const validAttachments = [];
   if (Array.isArray(rawAttachments)) {
     for (const url of rawAttachments.slice(0, 10)) {
-      if (typeof url === 'string' && DRIVE_RE.test(url) && url.length <= 2048) {
+      if (isValidDriveUrl(url)) {
         validAttachments.push(url);
       }
     }
   }
 
   // Append attachment links to the description as HTML (Calendar API supports HTML in description)
+  // (R2-1): HTML-encode URLs in href and link text to prevent injection.
   const fullDescription = validAttachments.length > 0
     ? (description ? description + '<br><br>' : '') +
       '📎 <b>Attachments:</b><br>' +
-      validAttachments.map((url) => `• <a href="${url}">${url}</a>`).join('<br>')
+      validAttachments.map((url) => {
+        const safe = escapeHtml(url);
+        return `• <a href="${safe}">${safe}</a>`;
+      }).join('<br>')
     : description;
 
   // participants may be string[] or { email, optional }[]

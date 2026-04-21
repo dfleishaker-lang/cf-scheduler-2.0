@@ -10,7 +10,9 @@ export const ENABLE_EXTERNAL_PARTICIPANTS = true;
 
 // ─── Message helpers ─────────────────────────────────────────────────────────
 
-let msgId = 0;
+// (R2-C2): use Date.now() as starting value so msgId never resets to 0 on HMR
+// or module re-evaluation — prevents duplicate React keys.
+let msgId = Date.now();
 function botMsg(text, extra = {}) {
   return { id: ++msgId, from: 'bot', text, ...extra };
 }
@@ -20,11 +22,13 @@ function userMsg(text) {
 
 // ─── Date parsing helpers ─────────────────────────────────────────────────────
 
-const CURRENT_YEAR = new Date().getFullYear();
-
 /**
  * Parse a date string and anchor it to the current calendar year when no year
  * is explicitly provided (e.g. "Feb 20", "March 5").
+ *
+ * (R2-C1): CURRENT_YEAR is now computed on each call instead of at module
+ * load time, so it stays correct across year boundaries (e.g. tab open
+ * over midnight Dec 31 → Jan 1).
  *
  * Strategy:
  *  1. Try parsing as-is. If the result is valid and has an explicit year
@@ -35,6 +39,7 @@ const CURRENT_YEAR = new Date().getFullYear();
 function parseAnchoredDate(raw) {
   if (!raw) return null;
   const str = raw.trim();
+  const currentYear = new Date().getFullYear();
 
   const hasYear = /\b(20\d{2})\b/.test(str);
   if (hasYear) {
@@ -42,7 +47,7 @@ function parseAnchoredDate(raw) {
     return isNaN(d) ? null : d;
   }
 
-  const withYear = `${str} ${CURRENT_YEAR}`;
+  const withYear = `${str} ${currentYear}`;
   const d = new Date(withYear);
   return isNaN(d) ? null : d;
 }
@@ -74,8 +79,8 @@ function parseRelativeRange(input) {
   } else if (normalized === 'next month') {
     start = new Date(now.getFullYear(), now.getMonth() + 1, 1);
     end = new Date(now.getFullYear(), now.getMonth() + 2, 0);
-  } else if (/^next (\d+|two|three|four|five|six|seven|eight) weeks?$/.test(normalized)) {
-    const WEEK_WORDS = { two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8 };
+  } else if (/^next (\d+|two|three|four|five|six|seven|eight|nine|ten) weeks?$/.test(normalized)) {
+    const WEEK_WORDS = { two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
     const match = normalized.match(/^next (\d+|\w+) weeks?$/);
     const n = parseInt(match[1], 10) || WEEK_WORDS[match[1]] || 2;
     start = today;
@@ -243,6 +248,11 @@ export function useChatFlow() {
     async (rawInput) => {
       // rawInput may be a string or a structured { email, name, optional }[] array
       const isStructured = Array.isArray(rawInput);
+      // (R2-M8): cap input length to prevent client-side DoS via oversized messages.
+      if (!isStructured && typeof rawInput === 'string' && rawInput.length > 5000) {
+        addMessage(botMsg('Input is too long. Please keep it under 5,000 characters.'));
+        return;
+      }
       const input = isStructured ? '' : rawInput.trim();
       // Empty Enter on optional steps: TIME_RANGE skips, DURATION uses default,
       // MEETING_SUBJECT/MEETING_DESCRIPTION/MEETING_ATTACHMENTS use defaults
@@ -503,6 +513,12 @@ export function useChatFlow() {
           // Call createCalendarEvent directly with all collected values to avoid
           // stale closure issues with confirmSlot and async state updates.
           const slotIdx = state.form.selectedSlotIndex;
+          // (R2-H3): guard against stale closure — selectedSlotIndex may be null
+          // if React batched the dispatches from earlier steps.
+          if (slotIdx == null || !state.slots[slotIdx]) {
+            addMessage(botMsg('Something went wrong — could not find the selected time slot. Please try again.'));
+            break;
+          }
           const slot = state.slots[slotIdx];
           dispatch({ type: 'SET_LOADING', payload: true });
           try {
