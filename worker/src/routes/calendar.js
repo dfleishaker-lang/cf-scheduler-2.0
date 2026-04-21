@@ -287,13 +287,10 @@ function formatSlot(slot, timeZone = 'America/Los_Angeles') {
 calendar.post('/available-slots', async (c) => {
   // (Q5): rate limit per authenticated user IP. available-slots triggers
   // up to 60 outbound Google API calls per request; a tight loop exhausts quota.
-  // (R2-4): prefer cf.connectingIp which is set by Cloudflare infrastructure and
-  // cannot be spoofed. Only fall back to x-cf-connecting-ip in development where
-  // cf object may not be populated. Direct worker access must be blocked at the
-  // network level (e.g. via CF Access or route configuration).
-  const ip = c.env.ENVIRONMENT === 'development'
-    ? (c.req.raw.cf?.connectingIp || c.req.header('x-cf-connecting-ip'))
-    : c.req.raw.cf?.connectingIp;
+  // (R2-4): prefer cf.connectingIp. Fall back to x-cf-connecting-ip injected by
+  // the trusted Pages proxy (cf object may not have connectingIp on internal routes).
+  // Direct worker access should be blocked at the network level via CF Access.
+  const ip = c.req.raw.cf?.connectingIp || c.req.header('x-cf-connecting-ip');
   if (!ip) return c.json({ error: 'Service unavailable' }, 503);
   const { success: rlOk } = await c.env.RL_CALENDAR_SLOTS.limit({ key: ip });
   if (!rlOk) return c.json({ error: 'Too many requests. Please wait a moment and try again.' }, 429);
@@ -566,10 +563,8 @@ calendar.post('/available-slots', async (c) => {
 /** POST /api/calendar/create-event */
 calendar.post('/create-event', async (c) => {
   // (Q5): rate limit per IP to prevent Google Calendar write abuse.
-  // (R2-4): same IP hardening as available-slots — see comment above.
-  const ip = c.env.ENVIRONMENT === 'development'
-    ? (c.req.raw.cf?.connectingIp || c.req.header('x-cf-connecting-ip'))
-    : c.req.raw.cf?.connectingIp;
+  // (R2-4): same IP approach as available-slots — see comment above.
+  const ip = c.req.raw.cf?.connectingIp || c.req.header('x-cf-connecting-ip');
   if (!ip) return c.json({ error: 'Service unavailable' }, 503);
   const { success: rlOk } = await c.env.RL_CALENDAR_CREATE.limit({ key: ip });
   if (!rlOk) return c.json({ error: 'Too many requests. Please wait a moment and try again.' }, 429);

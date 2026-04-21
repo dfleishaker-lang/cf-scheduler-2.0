@@ -77,7 +77,10 @@ export async function fetchAvailableSlots({ participants, durationStr, searchSta
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     console.error('[fetchAvailableSlots] server error:', err.error);
-    throw new Error(`Failed to fetch available slots (${res.status})`);
+    const e = new Error(`Failed to fetch available slots (${res.status})`);
+    e.status = res.status;
+    e.serverMessage = err.error || null;
+    throw e;
   }
   return res.json(); // { slots, durationMins, participants, timeZone }
 }

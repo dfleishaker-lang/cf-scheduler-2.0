@@ -689,14 +689,20 @@ export function useChatFlow() {
           );
         }
       } catch (err) {
-        // (M8): do not reflect err.message into the UI — server error
-        // strings could contain internal details. Log to console for debugging.
         console.error('[fetchAndShowSlots]', err);
         dispatch({ type: 'SET_LOADING', payload: false });
-        dispatch({ type: 'SET_STEP', payload: STEPS.ERROR });
-        addMessage(
-          botMsg('Something went wrong while fetching available slots. Please try again or contact IT support.')
-        );
+        // (M8): for 400 errors, show the server's actionable message (e.g.
+        // "Search window cannot exceed 60 days") so the user can correct input.
+        // For other errors, show a generic message to avoid leaking internals.
+        if (err.status === 400 && err.serverMessage) {
+          dispatch({ type: 'SET_STEP', payload: STEPS.TIME_RANGE });
+          addMessage(botMsg(`${err.serverMessage} Please adjust your input and try again.`));
+        } else {
+          dispatch({ type: 'SET_STEP', payload: STEPS.ERROR });
+          addMessage(
+            botMsg('Something went wrong while fetching available slots. Please try again or contact IT support.')
+          );
+        }
       }
     },
     [state.form, state.timeZone] // eslint-disable-line
