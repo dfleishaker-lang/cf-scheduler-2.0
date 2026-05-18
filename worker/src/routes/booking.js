@@ -49,7 +49,7 @@ booking.post('/', async (c) => {
   } catch {
     return c.json({ error: 'Invalid JSON body' }, 400);
   }
-  const { slots, participants, durationMins, timeZone } = body;
+  const { slots, participants, durationMins, timeZone, recipientEmail: rawRecipientEmail } = body;
 
   // (H1): organizer is always derived from the authenticated session —
   // never accepted from the request body, which an attacker could forge to
@@ -90,6 +90,17 @@ booking.post('/', async (c) => {
     // and may contain newlines (log injection) or very long strings.
     const display = String(invalidParticipant).slice(0, 100).replace(/[\r\n\0]/g, '');
     return c.json({ error: `Invalid participant email: ${display}` }, 400);
+  }
+
+  // (GAP-4): validate and store the intended recipient email if provided.
+  // This is set by the organizer at booking creation time and checked at
+  // confirm time — ensures only the intended recipient can confirm the slot.
+  let intendedRecipientEmail = null;
+  if (rawRecipientEmail !== undefined) {
+    if (typeof rawRecipientEmail !== 'string' || rawRecipientEmail.length > 254 || !EMAIL_RE.test(rawRecipientEmail)) {
+      return c.json({ error: 'Invalid recipient email address' }, 400);
+    }
+    intendedRecipientEmail = rawRecipientEmail.toLowerCase().trim();
   }
 
   // (NEW-4): validate IANA timezone.
@@ -157,6 +168,9 @@ booking.post('/', async (c) => {
     durationMins,
     timeZone: resolvedTimeZone,
     organizer,
+    // (GAP-4): store the intended recipient email so confirm can validate it.
+    // Null means the organizer did not restrict who can confirm.
+    intendedRecipientEmail,
     createdAt: Date.now(),
     confirmed: false,
   };
@@ -207,6 +221,11 @@ booking.get('/:token', async (c) => {
     confirmedSlot: (record.confirmedSlot && typeof record.confirmedSlot === 'object')
       ? record.confirmedSlot
       : null,
+    // (GAP-2/GAP-4): tell the client whether this booking requires the recipient
+    // to provide a specific email before slots are revealed. We expose only a
+    // boolean — not the actual expected email — so the client can gate the UI
+    // without leaking the organizer's intended recipient to anyone who loads the link.
+    requiresRecipientEmail: typeof record.intendedRecipientEmail === 'string',
   });
 });
 
@@ -253,8 +272,8 @@ booking.post('/:token/confirm', async (c) => {
     return c.json({ error: 'recipientEmail must be a string' }, 400);
   }
 
-  const preLockRecord = await c.env.BOOKINGS_KV.get(token, 'json');
-  if (!preLockRecord) return c.json({ error: 'Booking not found or expired' }, 404);
+  // Reuse preAuthRecord (fetched above for GAP-4 check) for pre-lock validation.
+  const preLockRecord = preAuthRecord;
   if (preLockRecord.confirmed) return c.json({ error: 'This slot has already been confirmed' }, 409);
 
   // (P11): validate that the stored record has the expected array fields
@@ -270,6 +289,22 @@ booking.post('/:token/confirm', async (c) => {
   }
   if (recipientEmail && (recipientEmail.length > 254 || !EMAIL_RE.test(recipientEmail))) {
     return c.json({ error: 'Invalid recipient email address' }, 400);
+  }
+
+  // (GAP-4): if the organizer pre-specified a recipient email at creation time,
+  // the submitted recipientEmail must match it (case-insensitive) before we
+  // touch KV or acquire the lock. This check is intentionally done pre-lock
+  // to avoid wasting a lock acquisition on an unauthorized caller.
+  // We read the record here only for this pre-lock check; the authoritative
+  // read happens post-lock via freshRecord.
+  const preAuthRecord = await c.env.BOOKINGS_KV.get(token, 'json');
+  if (!preAuthRecord) return c.json({ error: 'Booking not found or expired' }, 404);
+  if (typeof preAuthRecord.intendedRecipientEmail === 'string') {
+    if (!recipientEmail || recipientEmail.toLowerCase() !== preAuthRecord.intendedRecipientEmail) {
+      // Return the same 404 used for missing tokens — don't leak that the token
+      // exists but the email didn't match, which would allow enumeration.
+      return c.json({ error: 'Booking not found or expired' }, 404);
+    }
   }
   // Sanitise name: trim to 100 chars, strip HTML-sensitive characters,
   // (Q8): strip Unicode bidi override / direction control chars,
@@ -466,6 +501,66 @@ booking.post('/:token/confirm', async (c) => {
       // slots, participants, and organizer intentionally omitted post-confirmation
     };
     await c.env.BOOKINGS_KV.put(token, JSON.stringify(confirmedRecord), { expirationTtl: KV_TTL_CONFIRMED });
+
+    // (GAP-6): write an audit record server-side so there is a persistent log
+    // of who confirmed the booking and when. Stored in BOOKINGS_KV with a 90-day
+    // TTL — enough for incident investigation without accumulating indefinitely.
+    // Only the first 8 chars of the token are stored in the key (same truncation
+    // used in console.log throughout this file) to avoid logging the full secret.
+    // The full token is not needed to look up the audit record by approximate date.
+    const auditRecord = {
+      tokenPrefix:    token.slice(0, 8),
+      confirmedAt:    Date.now(),
+      recipientEmail: recipientEmail || null,
+      slotLabel:      typeof slot.label === 'string' ? slot.label : null,
+      organizer:      record.organizer,
+    };
+    // Audit key: audit:<tokenPrefix>:<confirmedAt> — unique per confirmation
+    await c.env.BOOKINGS_KV.put(
+      `audit:${token.slice(0, 8)}:${auditRecord.confirmedAt}`,
+      JSON.stringify(auditRecord),
+      { expirationTtl: 90 * 24 * 60 * 60 }
+    ).catch((err) => {
+      // Non-fatal — log but do not fail the confirm response over an audit write error.
+      console.error('[Booking] Failed to write audit record:', err.message);
+    });
+
+    // (GAP-5): send the organizer a notification email via Gmail so they know
+    // the booking was confirmed, separate from the Google Calendar invite.
+    // Non-fatal — a notification failure must not roll back a successful booking.
+    try {
+      const notifyHeaders = await authHeader(record.organizer, c.env);
+      const slotLabel = typeof slot.label === 'string' ? slot.label : `${slot.start} – ${slot.end}`;
+      const recipientDisplay = safeName
+        ? `${safeName}${recipientEmail ? ` (${recipientEmail})` : ''}`
+        : (recipientEmail || 'your external recipient');
+      const emailBody = [
+        `Your booking link has been confirmed.`,
+        ``,
+        `Confirmed by: ${recipientDisplay}`,
+        `Time: ${slotLabel}`,
+        ``,
+        `A Google Calendar invite has been sent to all attendees.`,
+      ].join('\n');
+      // RFC 2822 email format required by Gmail API raw send
+      const rawEmail = [
+        `To: ${record.organizer}`,
+        `Subject: Meeting confirmed: ${slotLabel}`,
+        `Content-Type: text/plain; charset=utf-8`,
+        ``,
+        emailBody,
+      ].join('\r\n');
+      // Base64url-encode per Gmail API spec
+      const encoded = btoa(rawEmail).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+        method: 'POST',
+        headers: { ...notifyHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ raw: encoded }),
+      });
+      console.log(`[Booking] Organizer notification sent for token ${token.slice(0, 8)}…`);
+    } catch (notifyErr) {
+      console.error('[Booking] Failed to send organizer notification:', notifyErr.message);
+    }
 
     // (F1): explicitly release the DO lock on the success path so the
     // alarm is cancelled immediately. Without this, the alarm fires 60 s after

@@ -14,12 +14,14 @@ export async function fetchCurrentUser() {
   return res.json(); // { email, name, picture }
 }
 
-export async function createBooking({ slots, participants, durationMins, timeZone }) {
+export async function createBooking({ slots, participants, durationMins, timeZone, recipientEmail }) {
   // Note: organizer is derived server-side from the authenticated session (H1 fix)
+  // recipientEmail is the intended external recipient — stored server-side and
+  // checked at confirm time so only that person can confirm the slot (GAP-4).
   const res = await fetchWithTimeout('/api/booking', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ slots, participants, durationMins, timeZone }),
+    body: JSON.stringify({ slots, participants, durationMins, timeZone, recipientEmail: recipientEmail || undefined }),
   });
   if (!res.ok) {
     // (F8): log server error detail to console only — never propagate

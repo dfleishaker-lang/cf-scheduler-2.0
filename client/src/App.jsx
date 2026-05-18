@@ -199,7 +199,8 @@ function ChatApp() {
     state.step === STEPS.CONFIRM_WHICH ||
     state.step === STEPS.MEETING_SUBJECT ||
     state.step === STEPS.MEETING_DESCRIPTION ||
-    state.step === STEPS.MEETING_ATTACHMENTS;
+    state.step === STEPS.MEETING_ATTACHMENTS ||
+    state.step === STEPS.RECIPIENT_EMAIL; // (GAP-4): collect recipient email
   // Only show the ChatInput skip link on the initial date range prompt, not
   // after a failed search (which shows its own Skip button via MessageActions)
   const showSkip = state.step === STEPS.TIME_RANGE && !state.form.nextWindowStart;

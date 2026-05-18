@@ -6,6 +6,8 @@ function safeHref(url) {
   return typeof url === 'string' && /^https:\/\//.test(url) ? url : null;
 }
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 export default function SlotPicker({ token }) {
   const [booking, setBooking] = useState(null);
   const [error, setError] = useState(null);
@@ -14,6 +16,14 @@ export default function SlotPicker({ token }) {
   const [recipientEmail, setRecipientEmail] = useState('');
   const [confirming, setConfirming] = useState(false);
   const [confirmed, setConfirmed] = useState(null); // { slot, htmlLink, meetLink }
+
+  // (GAP-2): when the booking requires a specific recipient email, gate the
+  // slot display behind an email entry form. The recipient must enter their
+  // email and submit before slots are revealed. This is a UI-layer guard —
+  // the real enforcement happens server-side at confirm time (GAP-4 in worker).
+  const [emailVerified, setEmailVerified] = useState(false);
+  const [emailGateInput, setEmailGateInput] = useState('');
+  const [emailGateError, setEmailGateError] = useState('');
 
   useEffect(() => {
     // (L7): add .catch() so a network failure doesn't leave the
@@ -31,15 +41,23 @@ export default function SlotPicker({ token }) {
 
   const [inputError, setInputError] = useState('');
 
-  // FIX (M): validate email format client-side before submitting — the server
-  // validates it too, but surfacing a clear error in the UI avoids a round-trip
-  // and is better UX for the external (unauthenticated) recipient.
-  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  // (GAP-2): handle the email gate form submission. We validate format client-side
+  // for UX, then pre-fill recipientEmail so the confirm call uses the same value
+  // that will be checked server-side (GAP-4). We do NOT reveal whether the email
+  // matches server-side at this point — that check only happens on confirm.
+  const handleEmailGate = () => {
+    const trimmed = emailGateInput.trim().toLowerCase();
+    if (!trimmed || !EMAIL_RE.test(trimmed) || trimmed.length > 254) {
+      setEmailGateError('Please enter a valid email address.');
+      return;
+    }
+    setEmailGateError('');
+    setRecipientEmail(trimmed); // pre-fill so confirm uses the same value
+    setEmailVerified(true);
+  };
 
   const handleConfirm = async (slotIndex) => {
     if (!recipientName.trim() || !recipientEmail.trim()) {
-      // Note: replace alert() with inline error state — alert() leaks UI
-      // details outside the React rendering context and is harder to style/test.
       setInputError('Please enter your name and email before selecting a time slot.');
       return;
     }
@@ -57,7 +75,14 @@ export default function SlotPicker({ token }) {
       // may contain internal API error details or server stack fragments.
       // Log the real error for debugging; show a generic message in the UI.
       console.error('[SlotPicker] confirmBooking error:', err.message);
-      setError('Something went wrong while confirming your slot. Please try again or contact the organizer.');
+      // (GAP-4): a 404 at confirm time means the email didn't match — show
+      // a clear message rather than the generic "something went wrong".
+      const status = err.message?.match(/\((\d+)\)/)?.[1];
+      if (status === '404') {
+        setError('This booking link is not valid for your email address. Please contact the organizer.');
+      } else {
+        setError('Something went wrong while confirming your slot. Please try again or contact the organizer.');
+      }
     }
     setConfirming(false);
   };
@@ -127,6 +152,57 @@ export default function SlotPicker({ token }) {
     );
   }
 
+  // ── Email gate (GAP-2): show before slots if booking requires recipient email ──
+  if (booking && booking.requiresRecipientEmail && !emailVerified) {
+    return (
+      <Page>
+        <div style={{ textAlign: 'center', marginBottom: 24 }}>
+          <div style={{ fontSize: 40, marginBottom: 8 }}>🔒</div>
+          <h1 style={{ fontSize: 20, fontWeight: 700, color: '#1a202c', marginBottom: 6 }}>
+            Confirm Your Identity
+          </h1>
+          <p style={{ color: '#6b7280', fontSize: 14 }}>
+            This booking link was sent to a specific person. Please enter your email address to continue.
+          </p>
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <input
+            type="email"
+            placeholder="Your email address"
+            value={emailGateInput}
+            onChange={(e) => setEmailGateInput(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && handleEmailGate()}
+            maxLength={254}
+            style={{ ...inputStyle, width: '100%' }}
+            autoFocus
+          />
+          {emailGateError && (
+            <p style={{ color: '#dc2626', fontSize: 12, margin: 0 }}>{emailGateError}</p>
+          )}
+          <button
+            onClick={handleEmailGate}
+            style={{
+              padding: '10px 20px',
+              background: '#ea580c',
+              color: '#fff',
+              border: 'none',
+              borderRadius: 8,
+              fontWeight: 600,
+              fontSize: 14,
+              cursor: 'pointer',
+              width: '100%',
+            }}
+          >
+            Continue
+          </button>
+        </div>
+        <p style={{ fontSize: 11, color: '#94a3b8', textAlign: 'center', marginTop: 16 }}>
+          Your email will only be used to send your calendar invite.
+        </p>
+      </Page>
+    );
+  }
+
   // ── Slot picker ──────────────────────────────────────────────────────────────
   return (
     <Page>
@@ -181,7 +257,15 @@ export default function SlotPicker({ token }) {
             value={recipientEmail}
             onChange={(e) => setRecipientEmail(e.target.value)}
             maxLength={254}
-            style={inputStyle}
+            // (GAP-2): if email was pre-filled from the gate screen, make it
+            // read-only so the recipient can't swap to a different email at confirm time.
+            readOnly={booking?.requiresRecipientEmail && emailVerified}
+            style={{
+              ...inputStyle,
+              ...(booking?.requiresRecipientEmail && emailVerified
+                ? { background: '#f1f5f9', color: '#64748b', cursor: 'default' }
+                : {}),
+            }}
           />
         </div>
         {inputError && (

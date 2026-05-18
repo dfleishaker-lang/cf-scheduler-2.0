@@ -164,6 +164,9 @@ export function buildAuthUrl(state, env) {
     // for user search and has a narrower permission surface.
     'https://www.googleapis.com/auth/directory.readonly',
     'https://www.googleapis.com/auth/contacts.other.readonly',
+    // (GAP-5): gmail.send scope allows sending organizer notification emails
+    // when an external recipient confirms a booking link.
+    'https://www.googleapis.com/auth/gmail.send',
   ].join(' ');
 
   // (H2): extract email hint from state for login_hint, but validate

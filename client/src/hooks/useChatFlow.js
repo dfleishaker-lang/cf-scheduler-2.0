@@ -126,6 +126,9 @@ const STEPS = {
   MEETING_SUBJECT: 'MEETING_SUBJECT',
   MEETING_DESCRIPTION: 'MEETING_DESCRIPTION',
   MEETING_ATTACHMENTS: 'MEETING_ATTACHMENTS',
+  // (GAP-4): collect the intended recipient's email before generating the
+  // booking link so the worker can lock the link to that specific person.
+  RECIPIENT_EMAIL: 'RECIPIENT_EMAIL',
   DRAFT_EMAIL: 'DRAFT_EMAIL',
   DONE: 'DONE',
   ERROR: 'ERROR',
@@ -151,6 +154,7 @@ const initialState = {
     meetingDescription: '',
     meetingAttachments: [], // Google Drive URLs
     selectedSlotIndex: null,
+    recipientEmail: '',     // (GAP-4): intended external recipient email
   },
   slots: [],
   durationMins: 60,
@@ -446,6 +450,23 @@ export function useChatFlow() {
         }
 
         // (EXTERNAL is now answered after slots are shown — see handleExternalAnswer)
+
+        // ── Step 4b: Collect recipient email before generating booking link (GAP-4) ──
+        case STEPS.RECIPIENT_EMAIL: {
+          const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+          const trimmed = input.trim().toLowerCase();
+          if (!trimmed || !EMAIL_RE.test(trimmed) || trimmed.length > 254) {
+            addMessage(
+              botMsg("Please enter a valid email address for the recipient.", { inputHint: 'e.g. contact@example.com' })
+            );
+            return;
+          }
+          dispatch({ type: 'SET_FORM', payload: { recipientEmail: trimmed } });
+          addMessage(userMsg(trimmed));
+          // Now actually generate the booking link with the recipient email locked in
+          await generateBookingLink(trimmed);
+          break;
+        }
 
         // ── Step 5: User picks a slot number ────────────────────────────────
         case STEPS.CONFIRM_WHICH: {
@@ -821,8 +842,19 @@ export function useChatFlow() {
     );
   }, [state.slots.length, promptMeetingSubject]); // eslint-disable-line
 
-  // ── Button: Draft External Email ─────────────────────────────────────────────
-  const handleDraftEmail = useCallback(async () => {
+  // ── Button: Draft External Email — first collect recipient email (GAP-4) ──────
+  const handleDraftEmail = useCallback(() => {
+    dispatch({ type: 'SET_STEP', payload: STEPS.RECIPIENT_EMAIL });
+    addMessage(
+      botMsg(
+        "Who is this booking link for? Enter the recipient's email address so the link is locked to them — only they will be able to confirm the meeting.",
+        { inputHint: 'e.g. contact@example.com' }
+      )
+    );
+  }, []); // eslint-disable-line
+
+  // ── Internal: actually generate the booking link once recipient email is set ──
+  const generateBookingLink = useCallback(async (recipientEmail) => {
     dispatch({ type: 'SET_STEP', payload: STEPS.DRAFT_EMAIL });
     dispatch({ type: 'SET_LOADING', payload: true });
     addMessage(botMsg('Generating your booking link...'));
@@ -834,6 +866,9 @@ export function useChatFlow() {
         durationMins: state.durationMins,
         timeZone: state.timeZone,
         organizer: state.currentUser?.name || state.currentUser?.email || 'the team',
+        // (GAP-4): pass the intended recipient email so the worker locks the
+        // booking link to that specific person.
+        recipientEmail,
       });
 
       dispatch({ type: 'SET_LOADING', payload: false });
@@ -883,7 +918,7 @@ export function useChatFlow() {
       );
     } catch (err) {
       // (M8): do not reflect err.message into the UI
-      console.error('[handleDraftEmail]', err);
+      console.error('[generateBookingLink]', err);
       dispatch({ type: 'SET_LOADING', payload: false });
       addMessage(botMsg('Failed to generate the booking link. Please try again or contact IT support.'));
     }
